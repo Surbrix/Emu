@@ -22,4 +22,4 @@ No games are included. Put games you own in `%LOCALAPPDATA%\Programs\Emulator\ro
 
 Send `%LOCALAPPDATA%\Programs\Emulator\emulator-log.txt` (it lists the PC's hardware, the game speed every few seconds and every co-op step).
 
-Current version: 0.9.2
+Current version: 0.9.3
