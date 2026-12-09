@@ -1,0 +1,1 @@
+Put your own game files in the folder for each console (n64, nes, gc, ...), or use Add games in the app.
