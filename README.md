@@ -35,4 +35,4 @@ Send `%LOCALAPPDATA%\Programs\Emulator\emulator-log.txt` (it lists the PC's hard
 
 The PS3 core is RPCS3 (GPL-2.0, https://rpcs3.net) built as a library; its license and source (RPCS3 commit + our changes) are in `app/licenses` and `app/source/ps3core`.
 
-Current version: 0.12.9
+Current version: 0.12.10
