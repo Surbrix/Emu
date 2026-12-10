@@ -1,0 +1,13 @@
+ps3core.dll: the PlayStation 3 emulation of RPCS3 (https://rpcs3.net, GPL-2.0, see LICENSE-RPCS3.txt) built as a
+library for this emulator. Corresponding source:
+
+1. RPCS3 at commit 10714e5f6158ae72c1cd444dda3d524ce29b156b of https://github.com/RPCS3/rpcs3
+   (git clone --recursive https://github.com/RPCS3/rpcs3.git && git checkout 10714e5f6158ae72c1cd444dda3d524ce29b156b)
+2. rpcs3-changes.patch: our changes to RPCS3's own files (co-op frame copy: shrunk to 1920x1080 on the GPU, asked
+   from our game window instead of RPCS3's recording mode). Apply with: git apply rpcs3-changes.patch
+3. The files in this folder: ps3core.cpp / ps3core.h (the library's entry points and game window), ps3core.vcxproj
+   (the build project, copied into rpcs3\ by the build script), mouse_gyro_stub.cpp, ps3core_keys_pad.h and the
+   two Python helpers that generate pad_thread_noqt.cpp and ps3core_strings.inc from RPCS3's sources.
+
+Build steps (Windows, Visual Studio 2026 build tools, Vulkan SDK): build RPCS3's solution once (Release x64), then
+run tools\build-ps3core.bat from the emulator's source tree. These files are also in the release under source\ps3core.

@@ -1,0 +1,99 @@
+diff --git a/rpcs3/Emu/RSX/VK/VKGSRender.cpp b/rpcs3/Emu/RSX/VK/VKGSRender.cpp
+index ed16b44..43c5290 100644
+--- a/rpcs3/Emu/RSX/VK/VKGSRender.cpp
++++ b/rpcs3/Emu/RSX/VK/VKGSRender.cpp
+@@ -889,6 +889,7 @@ VKGSRender::~VKGSRender()
+ 	m_frame_context_storage.clear();
+ 
+ 	m_overlay_recording_img.reset();
++	m_capture_small_img.reset();
+ 	m_stencil_mirror_sampler.reset();
+ 
+ 	// Queries
+diff --git a/rpcs3/Emu/RSX/VK/VKGSRender.h b/rpcs3/Emu/RSX/VK/VKGSRender.h
+index 9c82d58..f832dea 100644
+--- a/rpcs3/Emu/RSX/VK/VKGSRender.h
++++ b/rpcs3/Emu/RSX/VK/VKGSRender.h
+@@ -206,6 +206,7 @@ private:
+ 	std::vector<vk::image*> m_fbo_images;
+ 
+ 	std::unique_ptr<vk::image> m_overlay_recording_img;
++	std::unique_ptr<vk::image> m_capture_small_img; // ps3core co-op stream: the frame shrunk to 1920x1080 on the GPU
+ 
+ #ifdef HAVE_OPENXR
+ 	// Shares presented frames with the OpenXR handler for headset rendering
+diff --git a/rpcs3/Emu/RSX/VK/VKPresent.cpp b/rpcs3/Emu/RSX/VK/VKPresent.cpp
+index 2841145..8dd6269 100644
+--- a/rpcs3/Emu/RSX/VK/VKPresent.cpp
++++ b/rpcs3/Emu/RSX/VK/VKPresent.cpp
+@@ -689,7 +689,9 @@ bool VKGSRender::present_frame(const rsx::display_flip_info_t& info)
+ 	const auto overlay_manager = RSX(m_ctx)->overlay_manager();
+ 	const bool has_overlay = (overlay_manager && overlay_manager->has_visible());
+ 	const bool user_asked_for_screenshot = g_user_asked_for_screenshot.exchange(false);
+-	const bool user_is_recording = (g_recording_mode != recording_mode::stopped && m_frame->can_consume_frame());
++	// ps3core: our frame says when the co-op stream wants frames. RPCS3's recording mode stays off, so its recorder
++	// (and cellAudio's recording path, which needs it alive) is never involved.
++	const bool user_is_recording = m_frame->can_consume_frame();
+ 	const bool need_media_capture = user_asked_for_screenshot || user_is_recording;
+ 
+ 	const auto render_overlays = [&](vk::framebuffer_holder* fbo, const areau& area)
+@@ -712,7 +714,17 @@ bool VKGSRender::present_frame(const rsx::display_flip_info_t& info)
+ 	// That introduces a WRITE_AFTER_PRESENT (from the previous present) when we later try to present on a different CB
+ 	if (image_to_flip && need_media_capture)
+ 	{
+-		const usz sshot_size = buffer_height * buffer_width * 4;
++		// ps3core co-op stream: big frames are shrunk straight to 1920x1080 (the PS3's 16:9 picture) on the GPU before
++		// they are read back (at 300% scale a 1080p game is 3840x3240, 50 MB per frame). One shrink of the full-detail
++		// frame keeps it sharp; shrinking to the game's own shape (1280x1080) and stretching later lost half the width.
++		u32 out_w = buffer_width, out_h = buffer_height;
++		const bool shrink = !user_asked_for_screenshot && (buffer_width > 1920 || buffer_height > 1080);
++		if (shrink)
++		{
++			out_w = 1920;
++			out_h = 1080;
++		}
++		const usz sshot_size = usz{out_h} * out_w * 4;
+ 
+ 		vk::buffer sshot_vkbuf(*m_device, utils::align(sshot_size, 0x100000), m_device->get_memory_mapping().host_visible_coherent,
+ 			VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, VK_BUFFER_USAGE_TRANSFER_DST_BIT, 0, VMM_ALLOCATION_POOL_UNDEFINED);
+@@ -747,6 +759,31 @@ bool VKGSRender::present_frame(const rsx::display_flip_info_t& info)
+ 			});
+ 		}
+ 
++		if (shrink)
++		{
++			const u32 cap_w = out_w, cap_h = out_h;
++
++			auto& cap_img = m_capture_small_img;
++			if (cap_img && (cap_img->format() != image_to_copy->format() || cap_img->width() != cap_w || cap_img->height() != cap_h))
++			{
++				vk::get_resource_manager()->dispose(cap_img);
++			}
++			if (!cap_img)
++			{
++				cap_img = std::make_unique<vk::image>(*m_device, m_device->get_memory_mapping().device_local, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
++					VK_IMAGE_TYPE_2D, image_to_copy->format(), cap_w, cap_h, 1, 1, 1, VK_SAMPLE_COUNT_1_BIT,
++					VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_TILING_OPTIMAL, VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
++					0, VMM_ALLOCATION_POOL_SYSTEM);
++			}
++			cap_img->change_layout(*m_current_command_buffer, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
++			vk::copy_scaled_image(*m_current_command_buffer, image_to_copy, cap_img.get(),
++				{ 0, 0, 0, static_cast<s32>(buffer_width), static_cast<s32>(buffer_height), 1 },
++				{ 0, 0, 0, static_cast<s32>(cap_w), static_cast<s32>(cap_h), 1 }, {}, true, VK_FILTER_LINEAR);
++			image_to_copy = cap_img.get();
++			copy_info.imageExtent.width = cap_w;
++			copy_info.imageExtent.height = cap_h;
++		}
++
+ 		image_to_copy->push_layout(*m_current_command_buffer, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+ 		vk::copy_image_to_buffer(*m_current_command_buffer, image_to_copy, &sshot_vkbuf, copy_info);
+ 		image_to_copy->pop_layout(*m_current_command_buffer);
+@@ -772,7 +809,7 @@ bool VKGSRender::present_frame(const rsx::display_flip_info_t& info)
+ 		}
+ 		else
+ 		{
+-			m_frame->present_frame(std::move(sshot_frame), buffer_width * 4, buffer_width, buffer_height, is_bgra);
++			m_frame->present_frame(std::move(sshot_frame), out_w * 4, out_w, out_h, is_bgra);
+ 		}
+ 	}
+ 

@@ -78,14 +78,17 @@ try {
 
   # 4. Windows Firewall: allow incoming co-op connections to the emulator (TCP 27888), on home and public networks
   Step 'Allowing co-op through Windows Firewall'
+  # TCP 27888 = the game connection, UDP 27888 = Player 2 finding the host by room code on the same network
   $ruleName = 'Emulator co-op'
-  $existing = Get-NetFirewallApplicationFilter -Program $Exe -ErrorAction SilentlyContinue | Get-NetFirewallRule -ErrorAction SilentlyContinue |
-              Where-Object { $_.DisplayName -eq $ruleName -and $_.Enabled -eq 'True' -and $_.Action -eq 'Allow' }
-  if ($existing) { Write-Host 'Already allowed' }
+  $findName = 'Emulator co-op (room code search)'
+  $rules = Get-NetFirewallApplicationFilter -Program $Exe -ErrorAction SilentlyContinue | Get-NetFirewallRule -ErrorAction SilentlyContinue |
+           Where-Object { $_.Enabled -eq 'True' -and $_.Action -eq 'Allow' }
+  if (($rules | Where-Object DisplayName -eq $ruleName) -and ($rules | Where-Object DisplayName -eq $findName)) { Write-Host 'Already allowed' }
   else {
     Write-Host 'Windows will ask for admin permission once (needed to change the firewall).'
-    $cmd = "Get-NetFirewallRule -DisplayName '$ruleName' -ErrorAction SilentlyContinue | Remove-NetFirewallRule; " +
-           "New-NetFirewallRule -DisplayName '$ruleName' -Direction Inbound -Program '$Exe' -Action Allow -Profile Any -Protocol TCP -LocalPort 27888 | Out-Null"
+    $cmd = "Get-NetFirewallRule -DisplayName '$ruleName','$findName' -ErrorAction SilentlyContinue | Remove-NetFirewallRule; " +
+           "New-NetFirewallRule -DisplayName '$ruleName' -Direction Inbound -Program '$Exe' -Action Allow -Profile Any -Protocol TCP -LocalPort 27888 | Out-Null; " +
+           "New-NetFirewallRule -DisplayName '$findName' -Direction Inbound -Program '$Exe' -Action Allow -Profile Any -Protocol UDP -LocalPort 27888 | Out-Null"
     try {
       $p = Start-Process powershell -ArgumentList '-NoProfile', '-Command', $cmd -Verb RunAs -Wait -PassThru -WindowStyle Hidden
       if ($p.ExitCode -eq 0) { Write-Host 'Done' } else { Write-Host 'Could not add the firewall rule. Hosting co-op may not work on this PC.' -ForegroundColor Yellow }

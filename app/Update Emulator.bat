@@ -82,6 +82,21 @@ try {
     }
   } finally { Remove-Item $temp -Recurse -Force -ErrorAction SilentlyContinue }
 
+  # Since 0.12: Player 2 can join with just the room code, found by a UDP search on port 27888. Older installs only
+  # allowed TCP 27888 through the firewall: add the UDP rule once (Windows asks for admin permission).
+  $findName = 'Emulator co-op (room code search)'
+  $found = Get-NetFirewallApplicationFilter -Program $Exe -ErrorAction SilentlyContinue | Get-NetFirewallRule -ErrorAction SilentlyContinue |
+           Where-Object { $_.DisplayName -eq $findName -and $_.Enabled -eq 'True' -and $_.Action -eq 'Allow' }
+  if (-not $found -and -not $env:EMU_SETUP_TEST) {
+    Write-Host 'Allowing "join with the room code" through Windows Firewall (Windows asks for admin permission once)...'
+    $cmd = "Get-NetFirewallRule -DisplayName '$findName' -ErrorAction SilentlyContinue | Remove-NetFirewallRule; " +
+           "New-NetFirewallRule -DisplayName '$findName' -Direction Inbound -Program '$Exe' -Action Allow -Profile Any -Protocol UDP -LocalPort 27888 | Out-Null"
+    try {
+      $p = Start-Process powershell -ArgumentList '-NoProfile', '-Command', $cmd -Verb RunAs -Wait -PassThru -WindowStyle Hidden
+      if ($p.ExitCode -ne 0) { Write-Host 'Could not add the firewall rule: Player 2 may need the invite instead of the room code.' -ForegroundColor Yellow }
+    } catch { Write-Host 'Skipped (permission was not given): Player 2 may need the invite instead of the room code. Run the update again to retry.' -ForegroundColor Yellow }
+  }
+
   $now = (Get-Content (Join-Path $InstallDir 'VERSION.txt') -ErrorAction SilentlyContinue | Select-Object -First 1)
   Write-Host ''
   Write-Host "Updated $old -> $now. Your games and saves were not touched." -ForegroundColor Green
