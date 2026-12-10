@@ -19,7 +19,15 @@ $BaseUrl    = 'https://github.com/Surbrix/Emu/raw/main/app/'
 $InstallDir = if ($env:EMU_INSTALL_DIR) { $env:EMU_INSTALL_DIR } else { Join-Path $env:LOCALAPPDATA 'Programs\Emulator' }
 $Exe        = Join-Path $InstallDir 'emulator.exe'
 
-function Url($rel) { $BaseUrl + (($rel -split '/') | ForEach-Object { [Uri]::EscapeDataString($_) }) -join '/' }
+# app/ + each part of the path escaped (the parentheses matter: without them a file in a subfolder became "dir name")
+function Url($rel) { $BaseUrl + ((($rel -split '/') | ForEach-Object { [Uri]::EscapeDataString($_) }) -join '/') }
+# GitHub sometimes drops a big download: try up to 4 times
+function Fetch($url, $file) {
+  for ($try = 1; ; $try++) {
+    try { Invoke-WebRequest -Uri $url -OutFile $file -UseBasicParsing; return }
+    catch { if ($try -ge 4) { throw }; Write-Host "    retrying ($($_.Exception.Message))"; Start-Sleep -Seconds (2 * $try) }
+  }
+}
 
 try {
   Write-Host 'Emulator update' -ForegroundColor Green
@@ -68,7 +76,7 @@ try {
       $n++
       $file = Join-Path $temp ([string]$n)
       Write-Host "  $($e.Rel)"
-      Invoke-WebRequest -Uri (Url $e.Rel) -OutFile $file -UseBasicParsing
+      Fetch (Url $e.Rel) $file
       $fs = [IO.File]::OpenRead($file)
       try { $got = -join ($sha.ComputeHash($fs) | ForEach-Object { $_.ToString('x2') }) } finally { $fs.Dispose() }
       if ($got -ne $e.Hash) { throw "$($e.Rel) arrived damaged. Run the update again." }
