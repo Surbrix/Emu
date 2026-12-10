@@ -3,7 +3,8 @@
 // Same config as RPCS3's: a player whose Handler is "Keyboard" maps PS3 buttons to key names ("K", "Up", "Space",
 // "Shift+K", several choices split by commas). The keys come from our app with ps3core_key() (Windows virtual-key
 // codes), not from a window, so co-op Player 2's keys reach the game while our window has the focus.
-// No mouse bindings, no analog key ramps (a key gives a full press / full stick).
+// No mouse bindings, no analog key ramps (a key gives a full press / full stick). ps3core_sticks gives a player real
+// analog sticks (used while none of that stick's keys is held).
 #include "Emu/Io/PadHandler.h"
 #include "Emu/Io/pad_config.h"
 #include "Input/product_info.h"
@@ -14,6 +15,8 @@
 
 // Key states set by ps3core_key (ps3core.cpp); index = Windows virtual-key code.
 extern std::array<atomic_t<u8>, 256> g_ps3core_keys;
+// Analog sticks set by ps3core_sticks (co-op Player 2's real sticks), per player; 0 = none
+extern std::array<atomic_t<u32>, 8> g_ps3core_sticks;
 
 class ps3core_keys_pad final : public PadHandlerBase
 {
@@ -171,10 +174,12 @@ public:
 				button.m_pressed = held(button.m_key_combos);
 				button.m_value = button.m_pressed ? 255 : 0;
 			}
-			for (AnalogStick& stick : pad->m_sticks)
+			const u32 analog = pad->m_player_id < g_ps3core_sticks.size() ? g_ps3core_sticks[pad->m_player_id].load() : 0;
+			for (usz i = 0; i < pad->m_sticks.size(); i++)
 			{
+				AnalogStick& stick = pad->m_sticks[i];
 				const bool low = held(stick.m_key_combos_min), high = held(stick.m_key_combos_max);
-				stick.m_value = low == high ? 128 : low ? 0 : 255;
+				stick.m_value = low != high ? (low ? 0 : 255) : analog && i < 4 ? static_cast<u16>(analog >> (i * 8) & 0xFF) : 128;
 			}
 		}
 	}

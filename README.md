@@ -6,7 +6,7 @@ A desktop emulator for Windows (64-bit) with online co-op.
 
 1. Download **[Install Emulator.bat](https://github.com/Surbrix/Emu/raw/main/Install%20Emulator.bat)** (right-click > Save link as).
 2. Double-click it. It downloads the app, installs it to `%LOCALAPPDATA%\Programs\Emulator`, adds the Microsoft Visual C++ runtime if needed, allows co-op through Windows Firewall (Windows asks for admin once), and makes Desktop and Start menu shortcuts.
-3. To update later, run **[Update Emulator.bat](https://github.com/Surbrix/Emu/raw/main/Update%20Emulator.bat)** (right-click > Save link as). It downloads only the program files that changed and never touches your games, saves or settings. (Running the installer again also works.)
+3. To update later, use the **Update Emulator** shortcut (Desktop or Start menu), or run any copy of **[Update Emulator.bat](https://github.com/Surbrix/Emu/raw/main/Update%20Emulator.bat)** you already have. It first fetches its own newest version from GitHub, then downloads only the program files that changed, so you never need to download the zip or the updater again. Your games, saves and settings are never touched. (Running the installer again also works.)
 
 If Windows SmartScreen warns about the file, click **More info > Run anyway**.
 
@@ -35,4 +35,4 @@ Send `%LOCALAPPDATA%\Programs\Emulator\emulator-log.txt` (it lists the PC's hard
 
 The PS3 core is RPCS3 (GPL-2.0, https://rpcs3.net) built as a library; its license and source (RPCS3 commit + our changes) are in `app/licenses` and `app/source/ps3core`.
 
-Current version: 0.12.8
+Current version: 0.12.9

@@ -104,8 +104,18 @@ try {
     $link.WorkingDirectory = $InstallDir
     $link.Description = 'Emulator'
     $link.Save()
+    # "Update Emulator": the updater in the emulator's folder (it fetches its own newest version from GitHub first)
+    $update = Join-Path $InstallDir 'Update Emulator.bat'
+    if (Test-Path -LiteralPath $update) {
+      $link = $shell.CreateShortcut((Join-Path $folder 'Update Emulator.lnk'))
+      $link.TargetPath = $update
+      $link.WorkingDirectory = $InstallDir
+      $link.IconLocation = "$Exe,0"
+      $link.Description = 'Update the emulator from GitHub'
+      $link.Save()
+    }
   }
-  Write-Host 'Desktop and Start menu shortcuts made'
+  Write-Host 'Desktop and Start menu shortcuts made (Emulator, Update Emulator)'
 
   Write-Host ''
   Write-Host 'All done.' -ForegroundColor Green

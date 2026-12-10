@@ -87,6 +87,7 @@ namespace rsx::overlays
 // ps3core_keys_pad.h: keyboard pad key states, set by ps3core_key
 #include "ps3core_keys_pad.h"
 std::array<atomic_t<u8>, 256> g_ps3core_keys{};
+std::array<atomic_t<u32>, 8> g_ps3core_sticks{};
 extern atomic_t<bool> g_game_window_focused;   // Emu/RSX/GSFrameBase.cpp: controllers are read only while set
 extern atomic_t<bool> g_disable_frame_limit;   // rpcs3qt/gs_frame.cpp's Ctrl+F10 "boost mode"
 namespace pad { extern atomic_t<bool> g_home_menu_requested; }   // Shift+F10: RPCS3's in-game menu
@@ -618,6 +619,11 @@ PS3CORE_API void ps3core_shutdown(void)
 PS3CORE_API void ps3core_key(int vk, int down)
 {
 	if (vk > 0 && vk < 256) g_ps3core_keys[vk] = down ? 1 : 0;
+}
+
+PS3CORE_API void ps3core_sticks(int player, unsigned packed)
+{
+	if (player >= 0 && player < 8) g_ps3core_sticks[player] = packed;
 }
 
 PS3CORE_API void ps3core_focus(int focused)

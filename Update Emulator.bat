@@ -15,7 +15,10 @@ $ProgressPreference = 'SilentlyContinue'
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 
 # The program files, one by one, plus files.txt (SHA-256, size and path of each). Change this line if the repo moves.
-$BaseUrl    = 'https://github.com/Surbrix/Emu/raw/main/app/'
+$BaseUrl    = if ($env:EMU_UPDATE_BASE) { $env:EMU_UPDATE_BASE } else { 'https://github.com/Surbrix/Emu/raw/main/app/' }
+# The newest copy of this updater: it is fetched and run first, so a fixed updater never has to be downloaded by hand.
+$SelfUrl    = if ($env:EMU_UPDATER_URL) { $env:EMU_UPDATER_URL } else { 'https://github.com/Surbrix/Emu/raw/main/Update%20Emulator.bat' }
+$Marker     = '#POWERSHELL' + '_PART'
 $InstallDir = if ($env:EMU_INSTALL_DIR) { $env:EMU_INSTALL_DIR } else { Join-Path $env:LOCALAPPDATA 'Programs\Emulator' }
 $Exe        = Join-Path $InstallDir 'emulator.exe'
 
@@ -27,6 +30,28 @@ function Fetch($url, $file) {
     try { Invoke-WebRequest -Uri $url -OutFile $file -UseBasicParsing; return }
     catch { if ($try -ge 4) { throw }; Write-Host "    retrying ($($_.Exception.Message))"; Start-Sleep -Seconds (2 * $try) }
   }
+}
+
+# Step 0 (since 0.12.9): get the newest updater from GitHub and run that instead of this copy. This copy is replaced
+# by it too, but only when the lines above the marker (the ones cmd.exe is running right now) are unchanged.
+if (-not $env:EMU_UPDATER_FRESH -and $env:EMU_SETUP_SELF) {
+  $env:EMU_UPDATER_FRESH = '1'
+  $newest = $null
+  try {
+    $tmp = Join-Path $env:TEMP ('emulator-updater-' + [guid]::NewGuid().ToString('N') + '.bat')
+    Invoke-WebRequest -Uri $SelfUrl -OutFile $tmp -UseBasicParsing
+    $newest = [IO.File]::ReadAllText($tmp)
+    $mine = [IO.File]::ReadAllText($env:EMU_SETUP_SELF)
+    $a = $newest.IndexOf($Marker); $b = $mine.IndexOf($Marker)
+    if ($a -lt 0) { $newest = $null }
+    elseif ($newest -ne $mine) {
+      if ($a -eq $b -and $newest.Substring(0, $a) -eq $mine.Substring(0, $b)) {
+        try { Copy-Item -LiteralPath $tmp -Destination $env:EMU_SETUP_SELF -Force; Write-Host 'This updater was refreshed from GitHub.' } catch { }
+      }
+    } else { $newest = $null }   # already the newest: just carry on
+  } catch { Write-Host "Could not check for a newer updater ($($_.Exception.Message)); using this one." -ForegroundColor Yellow }
+  finally { if ($tmp) { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue } }
+  if ($newest) { Invoke-Expression $newest.Substring($newest.IndexOf($Marker)); return }
 }
 
 try {
@@ -103,6 +128,23 @@ try {
       $p = Start-Process powershell -ArgumentList '-NoProfile', '-Command', $cmd -Verb RunAs -Wait -PassThru -WindowStyle Hidden
       if ($p.ExitCode -ne 0) { Write-Host 'Could not add the firewall rule: Player 2 may need the invite instead of the room code.' -ForegroundColor Yellow }
     } catch { Write-Host 'Skipped (permission was not given): Player 2 may need the invite instead of the room code. Run the update again to retry.' -ForegroundColor Yellow }
+  }
+
+  # An "Update Emulator" shortcut next to the Emulator ones (Desktop and Start menu), for the copy in the emulator's
+  # folder: it stays current by itself, so nothing has to be downloaded by hand for the next update.
+  $installed = Join-Path $InstallDir 'Update Emulator.bat'
+  if ((Test-Path -LiteralPath $installed) -and -not $env:EMU_SETUP_TEST) {
+    try {
+      $shell = New-Object -ComObject WScript.Shell
+      foreach ($folder in [Environment]::GetFolderPath('Desktop'), [Environment]::GetFolderPath('Programs')) {
+        $lnk = Join-Path $folder 'Update Emulator.lnk'
+        if (Test-Path -LiteralPath $lnk) { continue }
+        $link = $shell.CreateShortcut($lnk)
+        $link.TargetPath = $installed; $link.WorkingDirectory = $InstallDir; $link.IconLocation = "$Exe,0"
+        $link.Description = 'Update the emulator from GitHub'
+        $link.Save()
+      }
+    } catch { }
   }
 
   $now = (Get-Content (Join-Path $InstallDir 'VERSION.txt') -ErrorAction SilentlyContinue | Select-Object -First 1)

@@ -62,6 +62,10 @@ typedef void (*ps3core_capture_fn)(int on);
 typedef int (*ps3core_frame_fn)(void *dst, int dst_size, int *width, int *height);   // 1 = new frame copied
 PS3CORE_API void ps3core_capture(int on);
 PS3CORE_API int ps3core_frame(void *dst, int dst_size, int *width, int *height);
+// Real analog sticks for a player whose pad is the keyboard pad (co-op Player 2: player = 1). packed = 4 bytes
+// LX, LY, RX, RY, 0..255, 128 = centre, down/right = higher; 0 = off (sticks from keys only). Any thread.
+typedef void (*ps3core_sticks_fn)(int player, unsigned packed);
+PS3CORE_API void ps3core_sticks(int player, unsigned packed);
 PS3CORE_API int ps3core_install_start(const char *path);
 PS3CORE_API int ps3core_install_poll(int *percent, char *message, int message_size);
 
