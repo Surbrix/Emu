@@ -14,14 +14,19 @@
 #include "Emu/system_utils.hpp"
 #include "Emu/emu_callbacks.h"
 #include "Emu/IdManager.h"
+#include "Emu/Cell/lv2/sys_net/lv2_socket.h"
 #include "Emu/VFS.h"
 #include "Emu/localized_string_id.h"
 #include "Emu/vfs_config.h"
+#include "Emu/system_progress.hpp"
 #include "Loader/PUP.h"
 #include "Loader/TAR.h"
+#include "Loader/ISO.h"
+#include "Loader/PSF.h"
 #include "Crypto/unself.h"
 #include "Crypto/unpkg.h"
 #include "Crypto/key_vault.h"
+#include "Crypto/utils.h"
 #include "Emu/RSX/Overlays/overlay_utils.h"
 #include "Emu/RSX/GSFrameBase.h"
 #include "Emu/RSX/Core/RSXRendererFactory.h"
@@ -58,8 +63,10 @@
 #include <deque>
 #include <filesystem>
 #include <mutex>
+#include <set>
 
 LOG_CHANNEL(sys_log, "SYS");
+
 
 namespace audio
 {
@@ -146,6 +153,10 @@ void qt_events_aware_op(int repeat_duration_ms, std::function<bool()> wrapped_op
 }
 
 // ---- the game window: an HWND from our app (rpcs3qt/gs_frame.cpp does the same with a QWindow for Vulkan)
+// Emulator app frame generation switch / counter (defined in RPCS3's RSXThread.cpp, our change)
+extern atomic_t<int> g_emuapp_framegen;
+extern atomic_t<u64> g_emuapp_fg_generated;
+
 namespace
 {
 	HWND s_window = nullptr;
@@ -171,6 +182,8 @@ namespace
 		draw_context_t make_context() override { return nullptr; }
 		void set_current(draw_context_t) override {}
 		// Frames shown per second, like rpcs3qt/gs_frame.cpp's title (counted on every flip, updated twice a second).
+		// Also writes "Emulator app: fps" into RPCS3's log once a second (fps, slowest frame, frames over 50 ms), so a
+		// dip sits right next to whatever RPCS3 logged at that moment (SPU/shader compiles, sync waits). 2026-12-11.
 		void flip(draw_context_t, bool) override
 		{
 			const auto now = std::chrono::steady_clock::now();
@@ -182,9 +195,36 @@ namespace
 				m_frames = 0;
 				m_since = now;
 			}
+			if (m_last != std::chrono::steady_clock::time_point{})
+			{
+				const double gap_ms = std::chrono::duration<double, std::milli>(now - m_last).count();
+				if (gap_ms > m_worst_ms) m_worst_ms = gap_ms;
+				if (gap_ms > 50.0) m_slow++;
+				if (gap_ms > 25.0) m_long++;
+				if (gap_ms < 8.0) m_short++;
+			}
+			else
+			{
+				m_log_since = now;
+			}
+			m_last = now;
+			m_log_frames++;
+			const double log_secs = std::chrono::duration<double>(now - m_log_since).count();
+			if (log_secs >= 1.0)
+			{
+				const u64 gen = g_emuapp_fg_generated.load();
+				sys_log.warning("Emulator app: fps %.1f, slowest frame %.0f ms, frames over 50 ms: %u, generated %llu, gaps >25 ms: %u, <8 ms: %u", m_log_frames / log_secs, m_worst_ms, m_slow, gen - m_log_gen, m_long, m_short);
+				m_long = 0; m_short = 0;
+				m_log_gen = gen;
+				m_log_frames = 0; m_worst_ms = 0.0; m_slow = 0;
+				m_log_since = now;
+			}
 		}
-		std::chrono::steady_clock::time_point m_since{};
-		u32 m_frames = 0;
+		std::chrono::steady_clock::time_point m_since{}, m_last{}, m_log_since{};
+		u32 m_frames = 0, m_log_frames = 0, m_slow = 0;
+		double m_worst_ms = 0.0;
+		u64 m_log_gen = 0;
+		u32 m_long = 0, m_short = 0;
 		int client_width() override { RECT r{}; return s_window && GetClientRect(s_window, &r) ? r.right - r.left : 1280; }
 		int client_height() override { RECT r{}; return s_window && GetClientRect(s_window, &r) ? r.bottom - r.top : 720; }
 		f64 client_display_rate() override
@@ -554,7 +594,21 @@ PS3CORE_API int ps3core_boot(const char* path, void* window, char* error, int er
 	s_window = static_cast<HWND>(window);
 	s_fps = 0.0;   // our_frame is made again for each boot, so its frame counter starts over too
 	Emu.SetForceBoot(true);
-	const game_boot_result result = Emu.BootGame(path, "", false, cfg_mode::custom);
+	// The firmware's dev_flash folder (or dev_flash/vsh/module) = RPCS3's cache builder (its "Create firmware cache"):
+	// compiles vsh.self, every XMB plugin and the system libraries, then stops; nothing runs. Our app does this once before the first System Menu
+	// boot: RPCS3 itself only checks one tiny plugin (eseibrd.sprx) to decide the firmware is compiled, so a first
+	// compile that was cut short left the rest to compile while the XMB loads them, freezing it for 10-40 s each.
+	// Nothing else runs meanwhile, so it may use every CPU thread (our smooth play setting caps games to a quarter).
+	// Forward slashes: RPCS3 names a game's PPU cache folder after the part of the path after the last '/', so a
+	// Windows path (backslashes) put the whole path in the folder name and no cache could be saved (Black Ops 2 PSN
+	// install, 2026-12-11: 144 "Failed to create module file", full recompile every start).
+	std::string boot_path = path;
+	std::replace(boot_path.begin(), boot_path.end(), '\\', '/');
+	while (!boot_path.empty() && (boot_path.back() == '/' || boot_path.back() == '\\')) boot_path.pop_back();
+	const bool cache_build = fs::is_dir(boot_path) && (boot_path.ends_with("dev_flash") || boot_path.ends_with("vsh/module"));
+	const game_boot_result result = cache_build
+		? Emu.BootGame(boot_path, "", true, cfg_mode::custom, "", std::string("Core:\n  Max LLVM Compile Threads: 0\n"))
+		: Emu.BootGame(boot_path, "", false, cfg_mode::custom);
 	if (result != game_boot_result::no_errors)
 	{
 		const std::string text = fmt::format("%s", result);
@@ -571,7 +625,8 @@ PS3CORE_API void ps3core_pump(void) { if (s_ready) run_jobs(); }
 
 PS3CORE_API int ps3core_state(void)
 {
-	if (!s_ready || Emu.IsStopped()) return PS3CORE_STOPPED;
+	if (!s_ready || Emu.IsStopped(true)) return PS3CORE_STOPPED;
+	if (Emu.IsStopped()) return PS3CORE_BOOTING;   // still stopping: a new boot would fail with "Game is still running"
 	if (Emu.IsPaused()) return PS3CORE_PAUSED;
 	if (Emu.IsRunning()) return PS3CORE_RUNNING;
 	return PS3CORE_BOOTING;
@@ -592,9 +647,20 @@ PS3CORE_API void ps3core_pause(int paused)
 
 // Like the game window's Ctrl+S in rpcs3.exe (rpcs3qt/gs_frame.cpp): save, and with reload continue from that state
 // at once, which boots again and so re-reads the game's config (our Settings panel's Apply).
+//
+// Returns 0 = not possible now, 1 = saving, 2 = restarted the game fresh instead (reload only, see below).
 PS3CORE_API int ps3core_savestate(int reload)
 {
 	if (!s_ready || !(Emu.IsRunning() || Emu.IsPaused())) return 0;   // a loading game can't be saved
+	// RPCS3 cannot load back a state with the game's network sockets in it: Black Ops 2 crashed in lv2_socket::load
+	// (unknown socket type -> null, 2026-12-11). With sockets open, Apply restarts the game cleanly instead.
+	if (const u32 sockets = idm::select<lv2_socket>([](u32, lv2_socket&) {}))
+	{
+		if (!reload) return 0;
+		sys_log.warning("Emulator app: %u network socket(s) open, save states would not load; restarting the game to apply settings", sockets);
+		Emu.Restart(false, false);   // this game, not back to the System Menu it may have been started from
+		return 2;
+	}
 	if (reload)
 	{
 		Emu.after_kill_callback = []() { Emu.Restart(true, false); };
@@ -605,8 +671,183 @@ PS3CORE_API int ps3core_savestate(int reload)
 }
 
 PS3CORE_API double ps3core_fps(void) { return s_fps; }
-PS3CORE_API const char* ps3core_title(void) { return s_title.c_str(); }
-PS3CORE_API const char* ps3core_serial(void) { return s_serial.c_str(); }
+// Live: a game started from the System Menu replaces it in the same session (exitspawn)
+PS3CORE_API const char* ps3core_title(void) { if (s_ready && !Emu.IsStopped()) s_title = Emu.GetTitle(); return s_title.c_str(); }
+PS3CORE_API const char* ps3core_serial(void) { if (s_ready && !Emu.IsStopped()) s_serial = Emu.GetTitleID(); return s_serial.c_str(); }
+
+// A file of a disc: inside the image, or inside the disc folder
+static bool disc_file(iso_archive* image, const std::string& folder, const std::string& name, std::vector<u8>& out)
+{
+	fs::file f;
+	if (image)
+	{
+		if (auto in = image->open(name)) f = fs::file(std::move(in));
+	}
+	else f.open(folder + "/" + name);
+	if (!f) return false;
+	out = f.to_vector<u8>();
+	return true;
+}
+
+PS3CORE_API int ps3core_decrypt(const char* in, const char* out)
+{
+	if (!s_ready || !in || !out) return 0;
+	const fs::file elf = decrypt_self(fs::file(in));
+	if (!elf) { sys_log.error("Decrypt: could not decrypt '%s'", in); return 0; }
+	return fs::write_file(out, fs::rewrite, elf.to_vector<u8>()) ? 1 : 0;
+}
+
+// The EBOOT.BIN of a System Menu entry for a disc: a SELF header with a PSN license block (NPD) of type free, which is
+// all the menu reads before it starts a hard drive game (vsh.self 0x257bf4: 80029530 when there is no NPD block)
+static std::vector<u8> menu_eboot_stub(const std::string& title_id)
+{
+	std::vector<u8> f(0x200);
+	auto put32 = [&](usz at, u32 v) { const be_t<u32> b = v; std::memcpy(f.data() + at, &b, 4); };
+	auto put16 = [&](usz at, u16 v) { const be_t<u16> b = v; std::memcpy(f.data() + at, &b, 2); };
+	auto put64 = [&](usz at, u64 v) { const be_t<u64> b = v; std::memcpy(f.data() + at, &b, 8); };
+	// SCE header
+	put32(0x00, 0x53434500); put32(0x04, 2); put16(0x08, 0x000a); put16(0x0a, 1);
+	put32(0x0c, 0x1a0); put64(0x10, 0x200); put64(0x18, 0);
+	// Extended header: app info 0x70, ELF header 0x90, program headers 0xd0, supplemental headers 0x108 (0x90)
+	put64(0x20, 3); put64(0x28, 0x70); put64(0x30, 0x90); put64(0x38, 0xd0); put64(0x58, 0x108); put64(0x60, 0x90);
+	// App info: NPDRM application
+	put64(0x70, 0x1010000001000003); put32(0x78, 0x01000002); put32(0x7c, 8); put64(0x80, 0x0001000000000000);
+	// ELF header (PPC64, big endian, lv2) and one program header
+	put32(0x90, 0x7f454c46); f[0x94] = 2; f[0x95] = 2; f[0x96] = 1; f[0x97] = 0x66;
+	put16(0xa0, 2); put16(0xa2, 0x15); put32(0xa4, 1); put64(0xa8, 0x10200); put64(0xb0, 0x40);
+	put16(0xc4, 0x40); put16(0xc6, 0x38); put16(0xc8, 1);
+	put32(0xd0, 1); put32(0xd4, 5); put64(0xe0, 0x10000); put64(0xe8, 0x10000); put64(0x108 - 0x10, 0x10000);
+	// Supplemental header: NPDRM, last
+	put32(0x108, 3); put32(0x10c, 0x90); put64(0x110, 0);
+	const usz npd = 0x118;
+	put32(npd + 0x00, 0x4e504400); put32(npd + 0x04, 3); put32(npd + 0x08, 3 /* free */); put32(npd + 0x0c, 1 /* executable */);
+	const std::string content_id = "UP0000-" + title_id + "_00-0000000000000000";
+	std::memcpy(f.data() + npd + 0x10, content_id.data(), std::min<usz>(content_id.size(), 0x30));
+	// title hash: content id and file name; dev hash: the first 0x60 bytes, with the free license key
+	std::vector<u8> title(f.begin() + npd + 0x10, f.begin() + npd + 0x40);
+	for (char c : std::string_view("EBOOT.BIN")) title.push_back(static_cast<u8>(c));
+	aes_context ctx;
+	aes_setkey_enc(&ctx, NP_OMAC_KEY_3, 128);
+	aes_cmac(&ctx, title.size(), title.data(), f.data() + npd + 0x50);
+	u8 key[0x10];
+	for (int i = 0; i < 0x10; i++) key[i] = NP_KLIC_FREE[i] ^ NP_OMAC_KEY_2[i];
+	aes_setkey_enc(&ctx, key, 128);
+	aes_cmac(&ctx, 0x60, f.data() + npd, f.data() + npd + 0x60);
+	return f;
+}
+
+PS3CORE_API int ps3core_menu_games(const char* list)
+{
+	if (!s_ready) return 0;
+	const std::string game_dir = rpcs3::utils::get_hdd0_game_dir();
+	std::set<std::string> keep;
+	bool changed = false;   // the System Menu's game database must be rebuilt to show the change
+	for (std::string disc : fmt::split(list ? list : "", {"\n"}))
+	{
+		while (!disc.empty() && (disc.back() == '\r' || disc.back() == '/' || disc.back() == '\\')) disc.pop_back();
+		if (disc.empty()) continue;
+		std::unique_ptr<iso_archive> image;
+		if (fs::is_file(disc))
+		{
+			if (!is_iso_file(disc)) { sys_log.error("System Menu game: not a disc image: '%s'", disc); continue; }
+			image = std::make_unique<iso_archive>(disc);
+			if (!image->is_valid()) { sys_log.error("System Menu game: the disc image can not be read: '%s'", disc); continue; }
+		}
+		std::vector<u8> bytes;
+		if (!disc_file(image.get(), disc, "PS3_GAME/PARAM.SFO", bytes))
+		{
+			sys_log.error("System Menu game: no PS3_GAME/PARAM.SFO on '%s'", disc);
+			continue;
+		}
+		psf::registry sfo = psf::load_object(fs::make_stream(std::move(bytes)), disc);
+		const std::string title_id(psf::get_string(sfo, "TITLE_ID"));
+		if (title_id.size() != 9 || psf::get_string(sfo, "CATEGORY") != "DG")
+		{
+			sys_log.error("System Menu game: '%s' is not a PS3 game disc (TITLE_ID '%s', CATEGORY '%s')", disc, title_id, psf::get_string(sfo, "CATEGORY"));
+			continue;
+		}
+		// An HDD game for the System Menu. Folder: not the title id itself, which may hold the game's own data
+		std::string folder;
+		for (char first : std::string_view("EFGHJK"))
+		{
+			const std::string name = first + title_id.substr(1);
+			const std::string marker = game_dir + name + "/EMULATOR_DISC.TXT";
+			if (keep.count(name)) continue;
+			if (!fs::is_dir(game_dir + name) || (fs::is_file(marker) && fs::file(marker).to_string() == disc)) { folder = name; break; }
+		}
+		if (folder.empty()) { sys_log.error("System Menu game: no free folder for '%s'", disc); continue; }
+		const std::string dir = game_dir + folder + "/";
+		// A hard drive game (HG), like a PSN copy of the disc
+		sfo.insert_or_assign("CATEGORY", psf::string(4, "HG"));
+		const std::vector<u8> new_sfo = psf::save_object(sfo);
+		if (fs::file old_sfo{dir + "PARAM.SFO"}; !old_sfo || old_sfo.to_vector<u8>() != new_sfo) changed = true;
+		if (!fs::create_path(dir + "USRDIR") || !fs::write_file(dir + "PARAM.SFO", fs::rewrite, new_sfo))
+		{
+			sys_log.error("System Menu game: could not write '%s' (%s)", dir, fs::g_tls_error);
+			continue;
+		}
+		for (const char* media : {"ICON0.PNG", "ICON1.PAM", "PIC0.PNG", "PIC1.PNG", "PIC2.PNG", "SND0.AT3"})
+		{
+			if (disc_file(image.get(), disc, std::string("PS3_GAME/") + media, bytes)) fs::write_file(dir + media, fs::rewrite, bytes);
+			else fs::remove_file(dir + media);
+		}
+		// The System Menu opens the game's EBOOT.BIN before it starts it (80010006 without one) and wants a PSN
+		// (NPDRM) one: a disc EBOOT.BIN gives 80029530. Ours is a stub with a free license, never run: started from
+		// the menu, the emulator boots the disc instead (sys_process.cpp, EMULATOR_DISC.TXT)
+		{
+			const std::vector<u8> stub = menu_eboot_stub(title_id);
+			if (fs::file have{dir + "USRDIR/EBOOT.BIN"}; !have || have.to_vector<u8>() != stub)
+			{
+				if (!fs::write_file(dir + "USRDIR/EBOOT.BIN", fs::rewrite, stub))
+					sys_log.error("System Menu game: could not write EBOOT.BIN in '%s' (%s)", dir, fs::g_tls_error);
+				changed = true;
+			}
+		}
+		// The game's own data folders (CATEGORY GD): RPCS3 writes only 4 keys in their PARAM.SFO, which the System
+		// Menu lists as "Corrupted Data". Add the ones a PS3 writes, from the disc (the old file is kept as .bak).
+		for (const fs::dir_entry& entry : fs::dir(game_dir))
+		{
+			if (!entry.is_directory || !entry.name.starts_with(title_id)) continue;
+			const std::string data_sfo = game_dir + entry.name + "/PARAM.SFO";
+			psf::registry data = psf::load_object(data_sfo);
+			if (psf::get_string(data, "CATEGORY") != "GD" || data.contains("PARENTAL_LEVEL")) continue;
+			fs::copy_file(data_sfo, data_sfo + ".bak", false);
+			data.insert_or_assign("ATTRIBUTE", psf::entry(0));
+			data.insert_or_assign("PARENTAL_LEVEL", psf::entry(psf::get_integer(sfo, "PARENTAL_LEVEL", 0)));
+			data.insert_or_assign("RESOLUTION", psf::entry(psf::get_integer(sfo, "RESOLUTION", 0x3f)));
+			data.insert_or_assign("SOUND_FORMAT", psf::entry(psf::get_integer(sfo, "SOUND_FORMAT", 1)));
+			if (fs::write_file(data_sfo, fs::rewrite, psf::save_object(data)))
+			{
+				sys_log.notice("System Menu game: completed the PARAM.SFO of the game data '%s'", entry.name);
+				changed = true;
+			}
+		}
+		fs::write_file(dir + "EMULATOR_DISC.TXT", fs::rewrite, disc);
+		keep.insert(folder);
+		sys_log.notice("System Menu game: %s %s -> %s", title_id, psf::get_string(sfo, "TITLE"), dir);
+	}
+	// Our entries whose disc is gone
+	for (const fs::dir_entry& entry : fs::dir(game_dir))
+	{
+		if (!entry.is_directory || entry.name == "." || entry.name == ".." || keep.count(entry.name)) continue;
+		if (fs::is_file(game_dir + entry.name + "/EMULATOR_DISC.TXT"))
+		{
+			sys_log.notice("System Menu game: removing '%s' (its disc is no longer in the library)", entry.name);
+			fs::remove_all(game_dir + entry.name);
+			changed = true;
+		}
+	}
+	// The System Menu lists games from its database (dev_hdd0/mms/db), which it only rebuilds from the hard drive
+	// when dev_hdd0/mms/db.err holds 0x3E9 (it deletes the file after), like a PS3's "Rebuild Database"
+	if (changed)
+	{
+		const u8 rebuild[4] = {0x00, 0x00, 0x03, 0xE9};
+		const std::string err = rpcs3::utils::get_hdd0_dir() + "mms/db.err";
+		fs::create_path(rpcs3::utils::get_hdd0_dir() + "mms");
+		if (fs::write_file(err, fs::rewrite, static_cast<const void*>(rebuild), sizeof(rebuild))) sys_log.notice("System Menu game: database rebuild asked (%s)", err);
+	}
+	return static_cast<int>(keep.size());
+}
 
 PS3CORE_API void ps3core_shutdown(void)
 {
@@ -630,6 +871,18 @@ PS3CORE_API void ps3core_focus(int focused)
 {
 	g_game_window_focused = focused != 0;
 	if (!focused) for (auto& key : g_ps3core_keys) key = 0;
+}
+
+// Frame generation lives in RPCS3's Vulkan present code (VKPresent.cpp, our change); this only switches it.
+// fps = pictures a second to show (0 = off, 1 = 60); -1 only reads the generated-picture count.
+PS3CORE_API unsigned long long ps3core_framegen(int fps)
+{
+	if (fps >= 0 && g_emuapp_framegen.exchange(fps) != fps)
+	{
+		if (fps) sys_log.notice("Emulator app: frame generation on, locked to %d fps", fps == 1 ? 60 : fps);
+		else sys_log.notice("Emulator app: frame generation off");
+	}
+	return g_emuapp_fg_generated.load();
 }
 
 // The same setting as RPCS3's Audio > Master Volume; the audio thread reads it every buffer.
@@ -679,6 +932,16 @@ PS3CORE_API int ps3core_install_start(const char* path)
 		s_install_state = PS3CORE_INSTALL_OK;   // finished; ps3core_install_poll reports the result on our thread
 	});
 	return 1;
+}
+
+// RPCS3's compile progress (files = modules, parts = their compile chunks), as its "Compiling PPU Modules" screen
+// shows it. The cache builder (see ps3core_boot) starts no PS3 GPU, so our toolbar shows this instead. Any thread.
+PS3CORE_API void ps3core_progress(int* files_done, int* files_total, int* parts_done, int* parts_total)
+{
+	if (files_done) *files_done = static_cast<int>(g_progr_fdone.load());
+	if (files_total) *files_total = static_cast<int>(g_progr_ftotal.load());
+	if (parts_done) *parts_done = static_cast<int>(g_progr_pdone.load());
+	if (parts_total) *parts_total = static_cast<int>(g_progr_ptotal.load());
 }
 
 PS3CORE_API int ps3core_install_poll(int* percent, char* message, int message_size)

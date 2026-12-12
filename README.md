@@ -16,6 +16,7 @@ A few free test games made for this emulator are included. Put games you own in 
 
 - Built in (RPCS3's emulation, inside the app). Install the PS3 firmware once: get **PS3UPDAT.PUP** from Sony's PlayStation website, then use **Install PKG / Firmware** on the PlayStation 3 page. Firmware and games are never included here.
 - Put games you own in `roms\ps3` (disc folders or .iso) or install .pkg files the same way.
+- **Boot PlayStation 3** (top of the PlayStation 3 page) opens the PS3 System Menu (XMB) with no game; your disc games show in its Game column. The first boot compiles the firmware once, which takes a few minutes.
 - **Settings** (next to Host Co-op) changes resolution, speed and controls while the game runs.
 
 ## Co-op (up to 4 players on N64 and GameCube, 2 on PS3)
@@ -35,4 +36,4 @@ Send `%LOCALAPPDATA%\Programs\Emulator\emulator-log.txt` (it lists the PC's hard
 
 The PS3 core is RPCS3 (GPL-2.0, https://rpcs3.net) built as a library; its license and source (RPCS3 commit + our changes) are in `app/licenses` and `app/source/ps3core`.
 
-Current version: 0.12.10
+Current version: 0.12.25

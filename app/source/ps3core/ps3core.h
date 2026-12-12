@@ -15,7 +15,7 @@ extern "C" {
 #define PS3CORE_API
 #endif
 
-enum { PS3CORE_API_VERSION = 2 };
+enum { PS3CORE_API_VERSION = 4 };
 enum { PS3CORE_STOPPED = 0, PS3CORE_BOOTING, PS3CORE_RUNNING, PS3CORE_PAUSED };
 
 // config_dir = RPCS3's portable folder (firmware, dev_hdd0, config\, savestates), e.g. ...\desktop\build\ps3-core\.
@@ -68,6 +68,27 @@ typedef void (*ps3core_sticks_fn)(int player, unsigned packed);
 PS3CORE_API void ps3core_sticks(int player, unsigned packed);
 PS3CORE_API int ps3core_install_start(const char *path);
 PS3CORE_API int ps3core_install_poll(int *percent, char *message, int message_size);
+// Compile progress (api 3): booting the firmware's dev_flash folder compiles the whole System Menu and
+// stops (RPCS3's cache builder); these count its modules and their compile chunks. Any thread.
+typedef void (*ps3core_progress_fn)(int *files_done, int *files_total, int *parts_done, int *parts_total);
+PS3CORE_API void ps3core_progress(int *files_done, int *files_total, int *parts_done, int *parts_total);
+// System Menu entries for disc games (api 4). RPCS3 has no Blu-ray drive the System Menu can see, so each disc game
+// (a PS3 disc image .iso or a disc folder holding PS3_GAME, one path per line in list) gets a game entry on the PS3's
+// hard drive: dev_hdd0/game/<E + title id minus its first letter>, with the disc's PARAM.SFO (CATEGORY DG), icon,
+// backgrounds, sound, and EMULATOR_DISC.TXT = the disc's path. Starting it in the System Menu boots that disc (with
+// the game's own config) like our library does (our change in sys_process.cpp). Entries whose disc is no longer in
+// the list are removed (only folders holding EMULATOR_DISC.TXT). Returns the number of entries. Call before booting
+// vsh.self. ps3core_title / ps3core_serial follow whatever runs now (a game started from the System Menu).
+typedef int (*ps3core_menu_games_fn)(const char *list);
+PS3CORE_API int ps3core_menu_games(const char *list);
+// Tooling: decrypts a SELF/SPRX (firmware module, disc EBOOT) to a plain ELF/PRX file, like RPCS3's "Decrypt PS3
+// Binaries". 1 = written.
+PS3CORE_API int ps3core_decrypt(const char *in, const char *out);
+// Frame generation (optional export, 2026-12-11): 1 = show a motion-interpolated picture between game frames for
+// games running at 16-40 fps (30 fps -> 60 pictures/s, about half a frame more delay). Live, any thread.
+// Returns the number of generated pictures so far.
+typedef unsigned long long (*ps3core_framegen_fn)(int on);
+PS3CORE_API unsigned long long ps3core_framegen(int on);
 
 #ifdef __cplusplus
 }

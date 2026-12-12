@@ -1,8 +1,440 @@
+diff --git a/rpcs3/Emu/Cell/PPUModule.cpp b/rpcs3/Emu/Cell/PPUModule.cpp
+index 1ff5784..d794066 100644
+--- a/rpcs3/Emu/Cell/PPUModule.cpp
++++ b/rpcs3/Emu/Cell/PPUModule.cpp
+@@ -2477,6 +2477,30 @@ bool ppu_load_exec(const ppu_exec_object& elf, bool virtual_load, const std::str
+ 		g_fxo->get<patch_engine>().apply(applied, Emu.GetTitleID() + '-' + hash, [&](u32 addr, u32 size) { return _main.get_ptr<u8>(addr, size); });
+ 	}
+ 
++	// ps3core: our patches of the System Menu (vsh.self), from config/emulator-vsh-patches.txt written by our app.
++	// Lines "ADDRESS OLD NEW" (hex, one 32-bit instruction each); a line is applied only when the instruction there
++	// is OLD, so another firmware version is left alone.
++	if (!ar && elf_path.ends_with("vsh.self"))
++	{
++		if (const fs::file list{fs::get_config_dir() + "config/emulator-vsh-patches.txt"})
++		{
++			for (const std::string& line : fmt::split(list.to_string(), {"\n"}))
++			{
++				u32 addr = 0, old_value = 0, new_value = 0;
++				if (std::sscanf(line.c_str(), "%x %x %x", &addr, &old_value, &new_value) != 3) continue;
++				be_t<u32>* ptr = reinterpret_cast<be_t<u32>*>(_main.get_ptr<u8>(addr, 4));
++				if (!ptr || *ptr != old_value)
++				{
++					ppu_loader.error("System Menu patch 0x%x skipped (0x%08x there, expected 0x%08x)", addr, ptr ? +*ptr : 0u, old_value);
++					continue;
++				}
++				*ptr = new_value;
++				applied.push_back(addr);
++				ppu_loader.success("System Menu patch 0x%x: 0x%08x -> 0x%08x", addr, old_value, new_value);
++			}
++		}
++	}
++
+ 	if (!applied.empty() || ar)
+ 	{
+ 		// Compare memory changes in memory after executable code sections end
+diff --git a/rpcs3/Emu/Cell/PPUThread.cpp b/rpcs3/Emu/Cell/PPUThread.cpp
+index f9f236e..cea9578 100644
+--- a/rpcs3/Emu/Cell/PPUThread.cpp
++++ b/rpcs3/Emu/Cell/PPUThread.cpp
+@@ -3876,7 +3876,10 @@ extern bool ppu_stdcx(ppu_thread& ppu, u32 addr, u64 reg_value)
+ 
+ struct jit_core_allocator
+ {
+-	const s16 thread_count = g_cfg.core.llvm_threads ? std::min<s32>(g_cfg.core.llvm_threads, limit()) : limit();
++	// Emulator app: PPU modules compile while the game waits for them (boot / module load), so use every CPU thread.
++	// The app's "Max LLVM Compile Threads" cap is meant for in-game compiles; on 4 threads a fresh GTA V PPU cache
++	// (280 modules) took ~3 min at ~35% CPU (2026-12-11).
++	const s16 thread_count = limit();
+ 
+ 	// Initialize global semaphore with the max number of threads
+ 	::semaphore<0x7fff> sem{std::max<s16>(thread_count, 1)};
+@@ -4365,7 +4368,7 @@ extern void ppu_precompile(std::vector<std::string>& dir_queue, std::vector<ppu_
+ 	// Especially when thread count is on the rise with each CPU generation
+ 	atomic_t<u32> file_size_limit = static_cast<u32>(std::clamp<u64>(utils::aligned_div<u64>(utils::get_total_memory(), 2000), 65536, u32{umax}));
+ 
+-	const u32 software_thread_limit = std::min<u32>(g_cfg.core.llvm_threads ? g_cfg.core.llvm_threads : u32{umax}, ::size32(file_queue));
++	const u32 software_thread_limit = ::size32(file_queue); // Emulator app: boot precompile ignores the in-game compile cap
+ 	const u32 cpu_thread_limit = utils::get_thread_count() > 8u ? std::max<u32>(utils::get_thread_count(), 2) - 1 : utils::get_thread_count(); // One LLVM thread less
+ 
+ 	std::vector<u128> decrypt_klics;
+@@ -5836,7 +5839,7 @@ bool ppu_initialize(const ppu_module<lv2_obj>& info, bool check_only, u64 file_s
+ 	{
+ 		atomic_t<bool> check_only_needs_compilation = false;
+ 
+-		const usz thread_count = std::min<usz>(link_workload.size(), rpcs3::utils::get_max_threads());
++		const usz thread_count = std::min<usz>(link_workload.size(), utils::get_thread_count()); // Emulator app: all threads (see jit_core_allocator)
+ 		const usz num_threads_succeeded = map_workload("PPU Loader "sv, thread_count, link_workload.size(), [&](usz index)
+ 		{
+ 			if (check_only_needs_compilation || (cpu ? cpu->state.all_of(cpu_flag::exit) : Emu.IsStopped()))
+@@ -5924,7 +5927,7 @@ bool ppu_initialize(const ppu_module<lv2_obj>& info, bool check_only, u64 file_s
+ 
+ 		*progress_dialog = get_localized_string(localized_string_id::PROGRESS_DIALOG_COMPILING_PPU_MODULES);
+ 
+-		const u32 thread_count = std::max<u32>(std::min<u32>(::size32(workload), rpcs3::utils::get_max_threads()), 1) - 1;
++		const u32 thread_count = std::max<u32>(std::min<u32>(::size32(workload), utils::get_thread_count()), 1) - 1; // Emulator app: all threads
+ 
+ 		struct thread_index_allocator
+ 		{
+diff --git a/rpcs3/Emu/Cell/SPUCommonRecompiler.cpp b/rpcs3/Emu/Cell/SPUCommonRecompiler.cpp
+index 02a80b6..182b529 100644
+--- a/rpcs3/Emu/Cell/SPUCommonRecompiler.cpp
++++ b/rpcs3/Emu/Cell/SPUCommonRecompiler.cpp
+@@ -953,7 +953,10 @@ void spu_cache::initialize(bool build_existing_cache)
+ 			total_funcs = build_existing_cache ? ::narrow<u32>(add_count) : 0;
+ 		}
+ 
+-		worker_count = std::min<u32>(rpcs3::utils::get_max_threads(), ::narrow<u32>(add_count));
++		// Emulator app: this is the boot-time SPU cache build; the game waits for it and nothing else runs, so use
++		// every CPU thread. "Max LLVM Compile Threads" (capped by the app for smooth play) still limits in-game compiles.
++		// GTA V: ~11.7k functions took ~39 s on 4 threads (2026-12-11).
++		worker_count = std::min<u32>(::utils::get_thread_count(), ::narrow<u32>(add_count));
+ 	}
+ 
+ 	atomic_t<u32> pending_progress = 0;
+diff --git a/rpcs3/Emu/Cell/lv2/sys_fs.cpp b/rpcs3/Emu/Cell/lv2/sys_fs.cpp
+index d905c68..50de81f 100644
+--- a/rpcs3/Emu/Cell/lv2/sys_fs.cpp
++++ b/rpcs3/Emu/Cell/lv2/sys_fs.cpp
+@@ -1,6 +1,7 @@
+ #include "stdafx.h"
+ #include "sys_sync.h"
+ #include "sys_fs.h"
++#include "sys_process.h"
+ #include "sys_memory.h"
+ #include "util/asm.hpp"
+ 
+@@ -1460,6 +1461,8 @@ error_code sys_fs_open(ppu_thread& ppu, vm::cptr<char> path, s32 flags, vm::ptr<
+ 		return {path_error, vpath};
+ 	}
+ 
++	lv2_vsh_note_open(vpath);
++
+ 	auto [error, ppath, real, file, type] = lv2_file::open(vpath, flags, mode, arg.get_ptr(), size);
+ 
+ 	if (error)
+diff --git a/rpcs3/Emu/Cell/lv2/sys_process.cpp b/rpcs3/Emu/Cell/lv2/sys_process.cpp
+index 7521c63..8ac0b0b 100644
+--- a/rpcs3/Emu/Cell/lv2/sys_process.cpp
++++ b/rpcs3/Emu/Cell/lv2/sys_process.cpp
+@@ -8,6 +8,7 @@
+ #include "Crypto/unedat.h"
+ #include "Emu/Cell/ErrorCodes.h"
+ #include "Emu/Cell/PPUThread.h"
++#include "Emu/Cell/timers.hpp"
+ #include "sys_lwmutex.h"
+ #include "sys_lwcond.h"
+ #include "sys_mutex.h"
+@@ -431,6 +432,124 @@ void _sys_process_exit2(ppu_thread& ppu, s32 status, vm::ptr<sys_exit2_param> ar
+ 	lv2_exitspawn(ppu, argv, envp, data);
+ }
+ 
++namespace
++{
++	struct vsh_menu_disc
++	{
++		shared_mutex mutex;
++		std::string disc;
++		u64 when = 0;
++	};
++
++	std::string read_menu_disc_marker(const std::string& folder_path)
++	{
++		std::string disc;
++
++		if (const fs::file marker{folder_path + "/EMULATOR_DISC.TXT"})
++		{
++			disc = marker.to_string();
++
++			while (!disc.empty() && (disc.back() == '\n' || disc.back() == '\r' || disc.back() == ' '))
++			{
++				disc.pop_back();
++			}
++		}
++
++		return disc;
++	}
++}
++
++// The System Menu reads the EBOOT.BIN of the game it is about to start
++void lv2_vsh_note_open(std::string_view vpath)
++{
++	if (!Emu.IsVsh() || !vpath.starts_with("/dev_hdd0/game/") || !vpath.ends_with("/USRDIR/EBOOT.BIN"))
++	{
++		return;
++	}
++
++	const std::string_view tail = vpath.substr(15);
++	const std::string folder{tail.substr(0, tail.find('/'))};
++	const std::string hdd0_game = vfs::get("/dev_hdd0/game/");
++
++	if (folder.empty() || hdd0_game.empty())
++	{
++		return;
++	}
++
++	std::string disc = read_menu_disc_marker(hdd0_game + "/" + folder);
++
++	if (disc.empty())
++	{
++		return;
++	}
++
++	auto& m = g_fxo->get<vsh_menu_disc>();
++	std::lock_guard lock(m.mutex);
++	m.disc = std::move(disc);
++	m.when = get_system_time();
++}
++
++// The System Menu goes into its in-game mode to start a game (it frees its RSX context first). RPCS3 runs one process
++// and stalls there, so when the game it just checked is one of our disc games, boot that disc now instead.
++bool lv2_vsh_menu_disc_launch(ppu_thread& ppu)
++{
++	if (!Emu.IsVsh())
++	{
++		return false;
++	}
++
++	std::string disc;
++	{
++		auto& m = g_fxo->get<vsh_menu_disc>();
++		std::lock_guard lock(m.mutex);
++
++		if (m.disc.empty() || get_system_time() - m.when > 5'000'000)
++		{
++			return false;
++		}
++
++		disc = std::move(m.disc);
++		m.disc.clear();
++	}
++
++	sys_process.success("Started from the System Menu: disc '%s'", disc);
++
++	Emu.CallFromMainThread([disc = std::move(disc)]() mutable
++	{
++		Emu.after_kill_callback = [disc = std::move(disc)]()
++		{
++			Emu.argv.clear();
++			Emu.envp.clear();
++			Emu.data.clear();
++			Emu.disc.clear();
++			Emu.hdd1.clear();
++			Emu.SetForceBoot(true);
++
++			if (auto res = Emu.BootGame(disc, "", false, cfg_mode::custom); res != game_boot_result::no_errors)
++			{
++				sys_process.fatal("Failed to boot the disc game from the System Menu! (path=\"%s\", error=%s)", disc, res);
++			}
++		};
++
++		signal_system_cache_can_stay();
++		Emu.SetContinuousMode(true);
++		Emu.Kill(false);
++	});
++
++	// Wait for GUI thread
++	while (auto state = +ppu.state)
++	{
++		if (is_stopped(state))
++		{
++			break;
++		}
++
++		ppu.state.wait(state);
++	}
++
++	return true;
++}
++
+ void lv2_exitspawn(ppu_thread& ppu, std::vector<std::string>& argv, std::vector<std::string>& envp, std::vector<u8>& data)
+ {
+ 	ppu.state += cpu_flag::wait;
+@@ -452,6 +571,34 @@ void lv2_exitspawn(ppu_thread& ppu, std::vector<std::string>& argv, std::vector<
+ 		std::string path = vfs::get(argv[0]);
+ 		std::string hdd1 = vfs::get("/dev_hdd1/");
+ 
++		// ps3core: the System Menu starts a game entry our app made for a disc game of its library
++		// (dev_hdd0/game/<folder>/EMULATOR_DISC.TXT = the disc image or disc folder). Boot that disc the way our
++		// library does (with the game's own config), as if the disc had been started from the PS3's drive.
++		std::string disc_boot;
++
++		if (Emu.IsVsh())
++		{
++			const std::string hdd0_game = vfs::get("/dev_hdd0/game/");
++
++			if (!hdd0_game.empty() && path.size() > hdd0_game.size() && path.starts_with(hdd0_game))
++			{
++				const std::string tail = path.substr(hdd0_game.size());
++				const std::string folder = tail.substr(0, tail.find_first_of("/\\"));
++
++				if (const fs::file marker{hdd0_game + "/" + folder + "/EMULATOR_DISC.TXT"})
++				{
++					disc_boot = marker.to_string();
++
++					while (!disc_boot.empty() && (disc_boot.back() == '\n' || disc_boot.back() == '\r' || disc_boot.back() == ' '))
++					{
++						disc_boot.pop_back();
++					}
++				}
++			}
++
++			sys_process.success("Started from the System Menu: %s (disc: '%s')", path, disc_boot);
++		}
++
+ 		const u128 klic = g_fxo->get<loaded_npdrm_keys>().last_key();
+ 
+ 		using namespace id_manager;
+@@ -496,8 +643,26 @@ void lv2_exitspawn(ppu_thread& ppu, std::vector<std::string>& argv, std::vector<
+ 		};
+ 
+ 		Emu.after_kill_callback = [func = std::move(func), argv = std::move(argv), envp = std::move(envp), data = std::move(data),
+-			disc = std::move(disc), path = std::move(path), hdd1 = std::move(hdd1), old_config = Emu.GetUsedConfig(), old_db_config = Emu.GetUsedDatabaseConfig(), klic]() mutable
++			disc = std::move(disc), path = std::move(path), hdd1 = std::move(hdd1), old_config = Emu.GetUsedConfig(), old_db_config = Emu.GetUsedDatabaseConfig(), klic,
++			disc_boot = std::move(disc_boot)]() mutable
+ 		{
++			if (!disc_boot.empty())
++			{
++				Emu.argv.clear();
++				Emu.envp.clear();
++				Emu.data.clear();
++				Emu.disc.clear();
++				Emu.hdd1.clear();
++				Emu.SetForceBoot(true);
++
++				if (auto res = Emu.BootGame(disc_boot, "", false, cfg_mode::custom); res != game_boot_result::no_errors)
++				{
++					sys_process.fatal("Failed to boot the disc game from the System Menu! (path=\"%s\", error=%s)", disc_boot, res);
++				}
++
++				return;
++			}
++
+ 			Emu.argv = std::move(argv);
+ 			Emu.envp = std::move(envp);
+ 			Emu.data = std::move(data);
+diff --git a/rpcs3/Emu/Cell/lv2/sys_process.h b/rpcs3/Emu/Cell/lv2/sys_process.h
+index 069584c..9c87e4d 100644
+--- a/rpcs3/Emu/Cell/lv2/sys_process.h
++++ b/rpcs3/Emu/Cell/lv2/sys_process.h
+@@ -105,6 +105,10 @@ s32 process_getpid();
+ s32 process_get_sdk_version(u32 pid, s32& ver);
+ void lv2_exitspawn(ppu_thread& ppu, std::vector<std::string>& argv, std::vector<std::string>& envp, std::vector<u8>& data);
+ 
++// ps3core: a game of the System Menu that is one of our disc games (dev_hdd0/game/<folder>/EMULATOR_DISC.TXT)
++void lv2_vsh_note_open(std::string_view vpath);
++bool lv2_vsh_menu_disc_launch(ppu_thread& ppu);
++
+ enum CellError : u32;
+ CellError process_is_spu_lock_line_reservation_address(u32 addr, u64 flags);
+ 
+diff --git a/rpcs3/Emu/Cell/lv2/sys_rsx.cpp b/rpcs3/Emu/Cell/lv2/sys_rsx.cpp
+index 7aaa54d..a787ed6 100644
+--- a/rpcs3/Emu/Cell/lv2/sys_rsx.cpp
++++ b/rpcs3/Emu/Cell/lv2/sys_rsx.cpp
+@@ -15,6 +15,7 @@
+ #include "util/asm.hpp"
+ #include "sys_event.h"
+ #include "sys_vm.h"
++#include "sys_process.h"
+ 
+ LOG_CHANNEL(sys_rsx);
+ 
+@@ -604,6 +605,12 @@ error_code sys_rsx_context_free(ppu_thread& ppu, u32 context_id)
+ 
+ 	sys_rsx.todo("sys_rsx_context_free(context_id=0x%x)", context_id);
+ 
++	// ps3core: the System Menu starts one of our disc games
++	if (lv2_vsh_menu_disc_launch(ppu))
++	{
++		return CELL_OK;
++	}
++
+ 	const auto render = rsx::get_current_renderer();
+ 
+ 	std::scoped_lock lock(render->sys_rsx_mtx);
+diff --git a/rpcs3/Emu/RSX/Common/TextureUtils.cpp b/rpcs3/Emu/RSX/Common/TextureUtils.cpp
+index 41cee23..abe1fdf 100644
+--- a/rpcs3/Emu/RSX/Common/TextureUtils.cpp
++++ b/rpcs3/Emu/RSX/Common/TextureUtils.cpp
+@@ -1184,7 +1184,16 @@ namespace rsx
+ 
+ 		if (is_swizzled && caps.supports_hw_deswizzle)
+ 		{
+-			result.require_deswizzle = true;
++			// Emulator app (2026-12-11): GPU deswizzle of 8/16-bit texels gives GTA V black NPC faces ("monkey face",
++			// regression from RPCS3 #17720, workaround posted in RPCS3 issue #3959). Those formats are swizzled on the CPU.
++			if (word_size > 1 && (word_size == 4 || (((word_size * words_per_block) & 3) == 0)))
++			{
++				result.require_deswizzle = true;
++			}
++			else
++			{
++				require_cpu_swizzle = true;
++			}
+ 		}
+ 
+ 		if (!require_cpu_byteswap && !require_cpu_swizzle)
+diff --git a/rpcs3/Emu/RSX/RSXThread.cpp b/rpcs3/Emu/RSX/RSXThread.cpp
+index 3cd6060..2cee1c8 100644
+--- a/rpcs3/Emu/RSX/RSXThread.cpp
++++ b/rpcs3/Emu/RSX/RSXThread.cpp
+@@ -20,6 +20,13 @@
+ #include "Emu/system_utils.hpp"
+ #include "Emu/Cell/PPUThread.h"
+ #include "Emu/Cell/timers.hpp"
++
++// Emulator app frame generation (used by VK/VKPresent.cpp and the ps3core library)
++atomic_t<int> g_emuapp_framegen{0};        // 0 off, 1 on
++atomic_t<u64> g_emuapp_fg_due_us{0};       // get_system_time() of the next output clock picture (0 = clock off)
++atomic_t<u64> g_emuapp_fg_period_us{16666}; // output clock period
++atomic_t<u64> g_emuapp_fg_tick{0};         // while the clock flips: the time it was due
++atomic_t<u64> g_emuapp_fg_generated{0};    // interpolated pictures shown
+ #include "Emu/Cell/lv2/sys_event.h"
+ #include "Emu/Cell/lv2/sys_time.h"
+ #include "Emu/Cell/Modules/cellGcmSys.h"
+@@ -1284,6 +1291,25 @@ namespace rsx
+ 		// Delaying this operation can cause desync due to the delay in firing the flip event
+ 		m_display.handle_pending_flip();
+ 
++		// Emulator app frame generation (VKPresent.cpp): the output clock. While it runs, game frames are only recorded and
++		// every picture on screen comes from here, one per period, whether or not the game delivered a frame in time.
++		// Done here like the guest flip above, so it also runs while the RSX thread waits on a semaphore (lock_wait):
++		// GTA V spends most of each frame there. Not in the middle of a draw call.
++		if (const u64 due = g_emuapp_fg_due_us.load(); due && !m_ctx->in_begin_end && !is_stopped())
++		{
++			if (const u64 now = get_system_time(); now >= due)
++			{
++				// Stay on the grid; if we fell a whole period behind, start a new one from now
++				const u64 period = std::max<u64>(g_emuapp_fg_period_us.load(), 4000);
++				g_emuapp_fg_due_us = (now - due >= period) ? now + period : due + period;
++				g_emuapp_fg_tick = due;
++				display_flip_info_t info{};
++				info.buffer = m_ctx->current_display_buffer;
++				m_display.flip(info);
++				g_emuapp_fg_tick = 0;
++			}
++		}
++
+ 		if (state != FIFO::state::lock_wait)
+ 		{
+ 			if (!m_ctx->in_begin_end &&
 diff --git a/rpcs3/Emu/RSX/VK/VKGSRender.cpp b/rpcs3/Emu/RSX/VK/VKGSRender.cpp
-index ed16b44..43c5290 100644
+index ed16b44..37d7e92 100644
 --- a/rpcs3/Emu/RSX/VK/VKGSRender.cpp
 +++ b/rpcs3/Emu/RSX/VK/VKGSRender.cpp
-@@ -889,6 +889,7 @@ VKGSRender::~VKGSRender()
+@@ -820,6 +820,10 @@ VKGSRender::~VKGSRender()
+ 	//Wait for device to finish up with resources
+ 	vkDeviceWaitIdle(*m_device);
+ 
++	// Emulator app: frame generation images (VKPresent.cpp) go before the device does
++	extern void vk_emuapp_fg_release();
++	vk_emuapp_fg_release();
++
+ 	// Globals. TODO: Refactor lifetime management
+ 	if (auto async_scheduler = g_fxo->try_get<vk::AsyncTaskScheduler>())
+ 	{
+@@ -889,6 +893,7 @@ VKGSRender::~VKGSRender()
  	m_frame_context_storage.clear();
  
  	m_overlay_recording_img.reset();
@@ -10,6 +442,25 @@ index ed16b44..43c5290 100644
  	m_stencil_mirror_sampler.reset();
  
  	// Queries
+@@ -1094,11 +1099,17 @@ void VKGSRender::on_unmap_memory_range(const utils::address_range32& range)
+ 	vk::unmap_dma(range.start, range.length());
+ }
+ 
++extern atomic_t<u64> g_emuapp_fg_due_us; // RSXThread.cpp: the emulator app's frame generation clock
++
+ void VKGSRender::on_semaphore_acquire_wait()
+ {
++	// Emulator app: also when a frame generation picture is due. GTA V waits here for about half of every frame, and
++	// without this the picture came ~16 ms late, right before the next game frame (pairs, test fg5 2026-12-11).
++	const u64 fg_due = g_emuapp_fg_due_us.load();
+ 	if (m_flush_requests.pending() ||
+ 		RSX(m_ctx)->display_ctrl().has_flip_request(rsx::thread::flip_request::emu_requested) ||
+-		(m_queue_status & flush_queue_state::deadlock))
++		(m_queue_status & flush_queue_state::deadlock) ||
++		(fg_due && get_system_time() >= fg_due))
+ 	{
+ 		RSX(m_ctx)->do_local_task(rsx::FIFO::state::lock_wait);
+ 	}
 diff --git a/rpcs3/Emu/RSX/VK/VKGSRender.h b/rpcs3/Emu/RSX/VK/VKGSRender.h
 index 9c82d58..f832dea 100644
 --- a/rpcs3/Emu/RSX/VK/VKGSRender.h
@@ -23,10 +474,626 @@ index 9c82d58..f832dea 100644
  #ifdef HAVE_OPENXR
  	// Shares presented frames with the OpenXR handler for headset rendering
 diff --git a/rpcs3/Emu/RSX/VK/VKPresent.cpp b/rpcs3/Emu/RSX/VK/VKPresent.cpp
-index 2841145..8dd6269 100644
+index 2841145..7d2e87b 100644
 --- a/rpcs3/Emu/RSX/VK/VKPresent.cpp
 +++ b/rpcs3/Emu/RSX/VK/VKPresent.cpp
-@@ -689,7 +689,9 @@ bool VKGSRender::present_frame(const rsx::display_flip_info_t& info)
+@@ -19,6 +19,584 @@
+ extern atomic_t<bool> g_user_asked_for_screenshot;
+ extern atomic_t<recording_mode> g_recording_mode;
+ 
++// ---------------------------------------------------------------------------------------------------------------------
++// Emulator app: frame generation (2026-12-11). Doubles the shown frame rate of slow games (30 fps -> 60 pictures/s).
++// On each guest flip N we show a picture interpolated between frame N-1 and N (motion-compensated, built on the GPU by
++// three compute passes below), keep a copy of N, and ask the RSX thread (rsx::thread::do_local_task) for a native UI
++// flip half a frame later, which shows the real frame N through the normal path. Costs ~half a frame of delay.
++// Only for guest frame intervals of 25-60 ms (16-40 fps), so 60 fps games are left alone.
++// ---------------------------------------------------------------------------------------------------------------------
++#include "VKResourceManager.h"
++#include "vkutils/barriers.h"
++#include "Emu/Cell/timers.hpp"
++#include "Utilities/StrUtil.h"
++#ifdef _WIN32
++#include <windows.h>
++#endif
++
++extern atomic_t<int> g_emuapp_framegen;        // defined in RSXThread.cpp; set by ps3core_framegen(): 0 off, 1 on
++extern atomic_t<u64> g_emuapp_fg_due_us;       // get_system_time() of the next output clock picture (0 = clock off)
++extern atomic_t<u64> g_emuapp_fg_generated;    // interpolated pictures shown (stats for the app log)
++extern atomic_t<u64> g_emuapp_fg_period_us;    // output clock period
++extern atomic_t<u64> g_emuapp_fg_tick;         // while the output clock flips: the time it was due (else 0)
++
++// Emulator app debugging (2026-12-11, GTA V water): EMU_RDOC_FRAME=N makes RenderDoc (when it is loaded into the
++// process) capture game frame N on RPCS3's own Vulkan instance (our app's window also uses Vulkan, so F12 caught that one).
++// Several frames: EMU_RDOC_FRAME=N,M. Does nothing without the variable or without RenderDoc.
++static void emuapp_renderdoc_frame(VkInstance inst)
++{
++	struct rdoc_api { void* fn[32]; };   // RENDERDOC_API_1_1_2: [19] StartFrameCapture, [21] EndFrameCapture
++	static rdoc_api* s_api = nullptr;
++	static std::vector<u32> s_frames;
++	static bool s_init = false;
++	static u32 s_n = 0;
++	static bool s_capturing = false;
++	if (!s_init)
++	{
++		s_init = true;
++		const char* e = std::getenv("EMU_RDOC_FRAME");
++		if (!e) return;
++		for (const auto& part : fmt::split(e, {","})) s_frames.push_back(static_cast<u32>(std::atoi(part.c_str())));
++#ifdef _WIN32
++		if (HMODULE mod = GetModuleHandleA("renderdoc.dll"))
++		{
++			using get_api_t = int (*)(int, void**);
++			if (auto get_api = reinterpret_cast<get_api_t>(GetProcAddress(mod, "RENDERDOC_GetAPI")))
++			{
++				void* api = nullptr;
++				if (get_api(10102, &api) == 1) s_api = static_cast<rdoc_api*>(api);   // eRENDERDOC_API_Version_1_1_2
++			}
++		}
++#endif
++		rsx_log.warning("Emulator app: RenderDoc capture of game frames %s: %s", e, s_api ? "ready" : "RenderDoc not loaded");
++	}
++	if (!s_api) return;
++	s_n++;
++	void* dev = inst ? *reinterpret_cast<void**>(inst) : nullptr;   // RENDERDOC_DEVICEPOINTER_FROM_VKINSTANCE
++	using frame_fn = void (*)(void*, void*);
++	if (s_capturing)
++	{
++		reinterpret_cast<frame_fn>(s_api->fn[21])(dev, nullptr);
++		s_capturing = false;
++		rsx_log.warning("Emulator app: RenderDoc captured game frame %u", s_n - 1);
++	}
++	if (std::find(s_frames.begin(), s_frames.end(), s_n) != s_frames.end())
++	{
++		reinterpret_cast<frame_fn>(s_api->fn[19])(dev, nullptr);
++		s_capturing = true;
++	}
++}
++
++namespace vk::emuapp_fg
++{
++	// Motion vectors: v = how far content moved from frame A (previous) to frame B (current): B(p) = A(p - v).
++	// The middle picture at p is the average of A(p - v/2) and B(p + v/2).
++	static const char* const s_common = R"(
++#version 450
++layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
++layout(push_constant) uniform push_block { ivec4 dims; vec4 prm; }; // dims: xy = image size, zw = grid size; prm.x = time t
++float lum(vec3 c) { return dot(c, vec3(0.299, 0.587, 0.114)); }
++)";
++
++	// Pass 0a: 1/16 size luminance picture (average of 16x16 pixels) of one frame.
++	static const char* const s_down = R"(
++layout(set=0, binding=0) uniform sampler2D TexB;
++layout(set=0, binding=1, r16f) uniform writeonly image2D DownOut;
++void main()
++{
++	ivec2 p = ivec2(gl_GlobalInvocationID.xy);
++	if (p.x >= dims.z || p.y >= dims.w) return;
++	float s = 0.0;
++	for (int y = 0; y < 16; y++)
++	for (int x = 0; x < 16; x++)
++		s += lum(texelFetch(TexB, clamp(p * 16 + ivec2(x, y), ivec2(0), dims.xy - 1), 0).rgb);
++	imageStore(DownOut, p, vec4(s / 256.0));
++}
++)";
++
++	// Pass 0b (2026-12-11, fast camera turns): one vector per 128x128 region on the 1/16 pictures, 8x8 samples, search
++	// +-16 (= +-256 px) in 1 (= 16 px) steps. Fast turns move ~60-160 px per game frame, past pass 1's +-48 px reach.
++	static const char* const s_region = R"(
++layout(set=0, binding=0, r16f) uniform readonly image2D DownA;
++layout(set=0, binding=1, r16f) uniform readonly image2D DownB;
++layout(set=0, binding=2, rg16f) uniform writeonly image2D VecOut;
++float DA(ivec2 p) { return imageLoad(DownA, clamp(p, ivec2(0), dims.xy - 1)).r; }
++float DB(ivec2 p) { return imageLoad(DownB, clamp(p, ivec2(0), dims.xy - 1)).r; }
++void main()
++{
++	ivec2 b = ivec2(gl_GlobalInvocationID.xy);
++	if (b.x >= dims.z || b.y >= dims.w) return;
++	ivec2 base = b * 8;
++	float bs[64];
++	for (int k = 0; k < 64; k++) bs[k] = DB(base + ivec2(k & 7, k >> 3));
++	float best = 1e9; ivec2 bestv = ivec2(0);
++	for (int dy = -16; dy <= 16; dy++)
++	for (int dx = -16; dx <= 16; dx++)
++	{
++		float sad = 0.0;
++		for (int k = 0; k < 64; k++) sad += abs(bs[k] - DA(base + ivec2(k & 7, k >> 3) - ivec2(dx, dy)));
++		sad += 0.002 * float(abs(dx) + abs(dy));
++		if (sad < best) { best = sad; bestv = ivec2(dx, dy) * 16; }
++	}
++	imageStore(VecOut, b, vec4(vec2(bestv), 0.0, 0.0));
++}
++)";
++
++	// Pass 1: one vector per 32x32 block, 8x8 samples 4 px apart, search +-48 px in 4 px steps around the region's vector
++	// first (ties go to it, so flat dark areas move with their surroundings), then +-12 px around zero.
++	static const char* const s_coarse = R"(
++layout(set=0, binding=0) uniform sampler2D TexA;
++layout(set=0, binding=1) uniform sampler2D TexB;
++layout(set=0, binding=2, rg16f) uniform writeonly image2D VecOut;
++layout(set=0, binding=3, rg16f) uniform readonly image2D VecRegion;
++float LA(ivec2 p) { return lum(texelFetch(TexA, clamp(p, ivec2(0), dims.xy - 1), 0).rgb); }
++float LB(ivec2 p) { return lum(texelFetch(TexB, clamp(p, ivec2(0), dims.xy - 1), 0).rgb); }
++void main()
++{
++	ivec2 b = ivec2(gl_GlobalInvocationID.xy);
++	if (b.x >= dims.z || b.y >= dims.w) return;
++	ivec2 base = b * 32 + 2;
++	float bs[64];
++	for (int k = 0; k < 64; k++) bs[k] = LB(base + ivec2(k & 7, k >> 3) * 4);
++	ivec2 rgrid = (dims.xy / 16 + 7) / 8;
++	ivec2 rv = ivec2(imageLoad(VecRegion, clamp(b / 4, ivec2(0), rgrid - 1)).xy);
++	float best = 1e9; ivec2 bestv = ivec2(0);
++	for (int c = 0; c < 2; c++)
++	{
++		ivec2 cen = c == 0 ? rv : ivec2(0);
++		if (c == 1 && rv == ivec2(0)) break;
++		const int r = c == 0 ? 12 : 3;   // around zero only +-12 px: enough for the HUD and still objects, keeps the cost of v2
++		for (int dy = -r; dy <= r; dy++)
++		for (int dx = -r; dx <= r; dx++)
++		{
++			ivec2 v = cen + ivec2(dx, dy) * 4;
++			float sad = 0.0;
++			for (int k = 0; k < 64; k++) sad += abs(bs[k] - LA(base + ivec2(k & 7, k >> 3) * 4 - v));
++			sad += 0.01 * float(abs(dx) + abs(dy));
++			if (sad < best) { best = sad; bestv = v; }
++		}
++	}
++	imageStore(VecOut, b, vec4(vec2(bestv), 0.0, 0.0));
++}
++)";
++
++	// Pass 2: one vector per 8x8 block at full resolution. Candidates: zero + the 9 nearest coarse vectors, then a
++	// +-3 px refine around the best. Prefers "no motion" when it matches about as well (keeps the HUD and still things sharp).
++	static const char* const s_fine = R"(
++layout(set=0, binding=0) uniform sampler2D TexA;
++layout(set=0, binding=1) uniform sampler2D TexB;
++layout(set=0, binding=2, rg16f) uniform readonly image2D VecCoarse;
++layout(set=0, binding=3, rgba16f) uniform writeonly image2D VecOut;
++float LA(ivec2 p) { return lum(texelFetch(TexA, clamp(p, ivec2(0), dims.xy - 1), 0).rgb); }
++float LB(ivec2 p) { return lum(texelFetch(TexB, clamp(p, ivec2(0), dims.xy - 1), 0).rgb); }
++float bs[64];
++float cost(ivec2 base, ivec2 v)
++{
++	float sad = 0.0;
++	for (int k = 0; k < 64; k++) sad += abs(bs[k] - LA(base + ivec2(k & 7, k >> 3) - v));
++	return sad;
++}
++void main()
++{
++	ivec2 b = ivec2(gl_GlobalInvocationID.xy);
++	if (b.x >= dims.z || b.y >= dims.w) return;
++	ivec2 base = b * 8;
++	for (int k = 0; k < 64; k++) bs[k] = LB(base + ivec2(k & 7, k >> 3));
++	ivec2 cgrid = (dims.zw + 3) / 4;
++	ivec2 cb = b / 4;
++	float sad0 = cost(base, ivec2(0));
++	float best = sad0; ivec2 bestv = ivec2(0);
++	for (int j = -1; j <= 1; j++)
++	for (int i = -1; i <= 1; i++)
++	{
++		ivec2 c = clamp(cb + ivec2(i, j), ivec2(0), cgrid - 1);
++		ivec2 v = ivec2(imageLoad(VecCoarse, c).xy);
++		float s = cost(base, v);
++		if (s < best) { best = s; bestv = v; }
++	}
++	ivec2 center = bestv;
++	for (int dy = -3; dy <= 3; dy++)
++	for (int dx = -3; dx <= 3; dx++)
++	{
++		if (dx == 0 && dy == 0) continue;
++		ivec2 v = center + ivec2(dx, dy);
++		float s = cost(base, v) + 0.02 * float(abs(dx) + abs(dy));
++		if (s < best) { best = s; bestv = v; }
++	}
++	// Flat areas match about everywhere: keep the block's own coarse vector when it is about as good (moves with its
++	// surroundings); zero only when clearly better (HUD and still objects match exactly there).
++	ivec2 pv = ivec2(imageLoad(VecCoarse, clamp(cb, ivec2(0), cgrid - 1)).xy);
++	float sp = cost(base, pv);
++	if (sp <= best * 1.05 + 0.2) { best = sp; bestv = pv; }
++	if (sad0 < best * 0.8) { best = sad0; bestv = ivec2(0); }
++	float m = 0.0;
++	for (int k = 0; k < 64; k++) m += bs[k];
++	m /= 64.0;
++	float con = 0.0;
++	for (int k = 0; k < 64; k++) con += abs(bs[k] - m);
++	imageStore(VecOut, b, vec4(vec2(bestv), best, con));   // zw: match error and contrast (luminance sums over 64 px)
++}
++)";
++
++	// Pass 3: the picture at time t between A (t = 0) and B (t = 1).
++	// Per pixel, try the 4 nearest block vectors, their smooth blend and zero; keep the one whose two samples agree best.
++	// Sharp: samples are whole source pixels (no bilinear softening) and only pixels where A and B already agree are
++	// mixed; elsewhere the pixel comes from the frame nearer in time. Owner saw a blur with the old 50/50 average (2026-12-11).
++	// Clear (2026-12-11, owner: "frames drop which causes frame gen to pick up and blur the screen"): no guessing past B
++	// when the game is late (t is clamped to 1 = the real frame), and where no vector matches (fast or new content, scene
++	// cuts) the pixel is the nearer real frame instead of a smeared guess.
++	// v3 (2026-12-11, smear in fast turns at night): designed and measured offline with D:\EmulatorBuild\scripts\fg_sim.py
++	// on RenderDoc frames (fast turn, 156 px between frames): error vs the real middle frame 0.075 -> 0.053.
++	static const char* const s_synth = R"(
++layout(set=0, binding=0) uniform sampler2D TexA;
++layout(set=0, binding=1) uniform sampler2D TexB;
++layout(set=0, binding=2, rgba16f) uniform readonly image2D VecFine;
++layout(set=0, binding=3, rgba8) uniform writeonly image2D OutTex;
++layout(set=0, binding=4, rg16f) uniform readonly image2D VecCoarse;
++vec2 V(ivec2 b) { return imageLoad(VecFine, clamp(b, ivec2(0), dims.zw - 1)).xy; }
++vec2 C(ivec2 b) { return imageLoad(VecCoarse, clamp(b, ivec2(0), (dims.zw + 3) / 4 - 1)).xy; }
++vec3 FA(vec2 q) { return texelFetch(TexA, clamp(ivec2(floor(q)), ivec2(0), dims.xy - 1), 0).rgb; }
++vec3 FB(vec2 q) { return texelFetch(TexB, clamp(ivec2(floor(q)), ivec2(0), dims.xy - 1), 0).rgb; }
++void main()
++{
++	ivec2 p = ivec2(gl_GlobalInvocationID.xy);
++	if (p.x >= dims.x || p.y >= dims.y) return;
++	float t = prm.x;
++	float ts = clamp(t, 0.0, 1.0);
++	vec2 pc = vec2(p) + 0.5;
++	vec2 fb = pc / 8.0 - 0.5;
++	ivec2 b0 = ivec2(floor(fb));
++	vec2 f = fract(fb);
++	vec2 v00 = V(b0), v10 = V(b0 + ivec2(1, 0)), v01 = V(b0 + ivec2(0, 1)), v11 = V(b0 + ivec2(1, 1));
++	vec2 cand[6];
++	cand[0] = mix(mix(v00, v10, f.x), mix(v01, v11, f.x), f.y);
++	cand[1] = v00; cand[2] = v10; cand[3] = v01; cand[4] = v11; cand[5] = vec2(0.0);
++	float beste = 1e9; vec2 bestv = vec2(0.0);
++	for (int i = 0; i < 6; i++)
++	{
++		// judge each vector at the middle, where it is most reliable, so the choice does not flicker as t moves
++		vec3 a = FA(pc - cand[i] * 0.5);
++		vec3 bb = FB(pc + cand[i] * 0.5);
++		vec3 d = abs(a - bb);
++		float e = d.r + d.g + d.b;
++		if (e < beste) { beste = e; bestv = cand[i]; }
++	}
++	vec3 col;
++	if (ts >= 0.999)
++	{
++		col = FB(pc);
++	}
++	else if (beste > max(0.06, 0.5 * imageLoad(VecFine, clamp(p / 8, ivec2(0), dims.zw - 1)).w * (3.0 / 64.0)))
++	{
++		// No vector matches well compared with the local contrast (works in dark scenes too). Slide the nearer real
++		// frame along the smooth motion of the area, unmixed: sharp and in the right place during camera turns.
++		vec2 sc = pc / 32.0 - 0.5;
++		ivec2 c0 = ivec2(floor(sc));
++		vec2 g = sc - vec2(c0);
++		vec2 vs = mix(mix(C(c0), C(c0 + ivec2(1, 0)), g.x), mix(C(c0 + ivec2(0, 1)), C(c0 + ivec2(1, 1)), g.x), g.y);
++		col = ts < 0.5 ? FA(pc - vs * ts) : FB(pc + vs * (1.0 - ts));
++	}
++	else
++	{
++		vec3 a = FA(pc - bestv * ts);
++		vec3 bb = FB(pc + bestv * (1.0 - ts));
++		vec3 d = abs(a - bb);
++		float e = d.r + d.g + d.b;
++		col = e < 0.15 ? mix(a, bb, ts) : (ts < 0.5 ? a : bb);
++	}
++	imageStore(OutTex, p, vec4(col, 1.0));
++}
++)";
++
++	// Copy of the current frame (B) into our "previous frame" image for the next interpolation.
++	static const char* const s_copy = R"(
++layout(set=0, binding=0) uniform sampler2D TexB;
++layout(set=0, binding=1, rgba8) uniform writeonly image2D OutTex;
++void main()
++{
++	ivec2 p = ivec2(gl_GlobalInvocationID.xy);
++	if (p.x >= dims.x || p.y >= dims.y) return;
++	imageStore(OutTex, p, vec4(texelFetch(TexB, p, 0).rgb, 1.0));
++}
++)";
++
++	struct fg_task : compute_task
++	{
++		std::unique_ptr<vk::sampler> m_sampler;
++		std::vector<std::string> m_names;   // binding order: textures first, then storage images
++		u32 m_textures = 0;
++		std::array<const vk::image_view*, 6> m_views{};
++		struct push_t { s32 dims[4]; float prm[4]; } m_push{};
++
++		fg_task(const char* body, std::vector<std::string> names, u32 textures)
++			: m_names(std::move(names)), m_textures(textures)
++		{
++			m_src = std::string(s_common) + body;
++			ssbo_count = 0;
++			use_push_constants = true;
++			push_constants_size = 32;
++			create();
++		}
++
++		std::vector<glsl::program_input> get_inputs() override
++		{
++			auto result = compute_task::get_inputs();
++			for (u32 i = 0; i < m_names.size(); ++i)
++			{
++				result.push_back(glsl::program_input::make(::glsl::program_domain::glsl_compute_program, m_names[i],
++					i < m_textures ? vk::glsl::input_type_texture : vk::glsl::input_type_storage_texture, 0, i));
++			}
++			return result;
++		}
++
++		void bind_resources(const vk::command_buffer&) override
++		{
++			if (!m_sampler)
++			{
++				m_sampler = std::make_unique<vk::sampler>(*vk::get_current_renderer(),
++					VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
++					VK_FALSE, 0.f, 1.f, 0.f, 0.f, VK_FILTER_LINEAR, VK_FILTER_LINEAR, VK_SAMPLER_MIPMAP_MODE_NEAREST, VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK);
++			}
++			for (u32 i = 0; i < m_names.size(); ++i)
++			{
++				if (i < m_textures) m_program->bind_uniform({ *m_views[i], *m_sampler }, 0, i);
++				else m_program->bind_uniform({ *m_views[i] }, 0, i);
++			}
++		}
++
++		void dispatch(const vk::command_buffer& cmd, std::initializer_list<vk::viewable_image*> images, s32 w, s32 h, s32 gw, s32 gh, s32 threads_x, s32 threads_y, float t)
++		{
++			u32 i = 0;
++			for (auto* img : images) m_views[i++] = img->get_view(rsx::default_remap_vector.with_encoding(VK_REMAP_IDENTITY));
++			m_push = { { w, h, gw, gh }, { t, 0.f, 0.f, 0.f } };
++			if (vk::is_renderpass_open(cmd)) vk::end_renderpass(cmd);
++			load_program(cmd);
++			vkCmdPushConstants(cmd, m_program->layout(), VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(m_push), &m_push);
++			vkCmdDispatch(cmd, static_cast<u32>(threads_x + 7) / 8, static_cast<u32>(threads_y + 7) / 8, 1);
++		}
++	};
++
++	struct down_task : fg_task { down_task() : fg_task(s_down, { "TexB", "DownOut" }, 1) {} };
++	struct region_task : fg_task { region_task() : fg_task(s_region, { "DownA", "DownB", "VecOut" }, 0) {} };
++	struct coarse_task : fg_task { coarse_task() : fg_task(s_coarse, { "TexA", "TexB", "VecOut", "VecRegion" }, 2) {} };
++	struct fine_task : fg_task { fine_task() : fg_task(s_fine, { "TexA", "TexB", "VecCoarse", "VecOut" }, 2) {} };
++	struct synth_task : fg_task { synth_task() : fg_task(s_synth, { "TexA", "TexB", "VecFine", "OutTex", "VecCoarse" }, 2) {} };
++	struct copy_task : fg_task { copy_task() : fg_task(s_copy, { "TexB", "OutTex" }, 1) {} };
++
++	struct state_t
++	{
++		std::unique_ptr<vk::viewable_image> prev, cur, out, vec_coarse, vec_fine, down_a, down_b, vec_region;
++		u32 w = 0, h = 0;
++		u32 frames = 0;          // real frames held in prev/cur (0..2)
++		bool active = false;     // output clock running: game frames are recorded, the clock shows pictures
++		u64 last_flip_us = 0;    // when `cur` arrived
++		double interval_us = 0.0;
++		double offset = 0.0;     // picture time t at last_flip_us (0 since 2026-12-11: no extra motion after a late frame)
++		u32 late_run = 0;        // game frames in a row much later than the usual interval (a real slowdown, not a hitch)
++	};
++	static state_t s_state;
++
++	static void dispose(std::unique_ptr<vk::viewable_image>& img)
++	{
++		if (img && img->value) vk::get_resource_manager()->dispose(img);
++		img.reset();
++	}
++
++	static void release_all()
++	{
++		dispose(s_state.prev); dispose(s_state.cur); dispose(s_state.out); dispose(s_state.vec_coarse); dispose(s_state.vec_fine);
++		dispose(s_state.down_a); dispose(s_state.down_b); dispose(s_state.vec_region);
++		s_state = {};
++		g_emuapp_fg_due_us = 0;
++	}
++
++	static std::unique_ptr<vk::viewable_image> make_image(u32 w, u32 h, VkFormat format, VkImageUsageFlags usage)
++	{
++		const auto pdev = vk::get_current_renderer();
++		return std::make_unique<vk::viewable_image>(*pdev, pdev->get_memory_mapping().device_local, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
++			VK_IMAGE_TYPE_2D, format, w, h, 1, 1, 1, VK_SAMPLE_COUNT_1_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_TILING_OPTIMAL,
++			usage, VK_IMAGE_CREATE_ALLOW_NULL_RPCS3, VMM_ALLOCATION_POOL_SWAPCHAIN, RSX_FORMAT_CLASS_COLOR);
++	}
++
++	static bool ensure_images(u32 w, u32 h)
++	{
++		if (s_state.prev && s_state.w == w && s_state.h == h) return true;
++		release_all();
++		const auto pdev = vk::get_current_renderer();
++		VkFormat color = VK_FORMAT_UNDEFINED;
++		for (VkFormat f : { VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_B8G8R8A8_UNORM })
++		{
++			const VkFlags need = VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_TRANSFER_SRC_BIT;
++			if ((pdev->get_format_properties(f).optimalTilingFeatures & need) == need) { color = f; break; }
++		}
++		if (color == VK_FORMAT_UNDEFINED) return false;
++		const VkImageUsageFlags color_usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
++		s_state.prev = make_image(w, h, color, color_usage);
++		s_state.cur = make_image(w, h, color, color_usage);
++		s_state.out = make_image(w, h, color, color_usage);
++		s_state.vec_coarse = make_image(utils::aligned_div(w, 32u), utils::aligned_div(h, 32u), VK_FORMAT_R16G16_SFLOAT, VK_IMAGE_USAGE_STORAGE_BIT);
++		s_state.vec_fine = make_image(utils::aligned_div(w, 8u), utils::aligned_div(h, 8u), VK_FORMAT_R16G16B16A16_SFLOAT, VK_IMAGE_USAGE_STORAGE_BIT);
++		const u32 dw = std::max(w / 16, 1u), dh = std::max(h / 16, 1u);
++		s_state.down_a = make_image(dw, dh, VK_FORMAT_R16_SFLOAT, VK_IMAGE_USAGE_STORAGE_BIT);
++		s_state.down_b = make_image(dw, dh, VK_FORMAT_R16_SFLOAT, VK_IMAGE_USAGE_STORAGE_BIT);
++		s_state.vec_region = make_image(utils::aligned_div(dw, 8u), utils::aligned_div(dh, 8u), VK_FORMAT_R16G16_SFLOAT, VK_IMAGE_USAGE_STORAGE_BIT);
++		if (!s_state.prev->value || !s_state.cur->value || !s_state.out->value || !s_state.vec_coarse->value || !s_state.vec_fine->value ||
++			!s_state.down_a->value || !s_state.down_b->value || !s_state.vec_region->value)
++		{
++			release_all();
++			return false;
++		}
++		s_state.w = w; s_state.h = h;
++		rsx_log.notice("Emulator app: frame generation images %ux%u", w, h);
++		return true;
++	}
++
++	static void cs_barrier(const vk::command_buffer& cmd, vk::viewable_image* img)
++	{
++		vk::insert_image_memory_barrier(cmd, img->value, img->current_layout, img->current_layout,
++			VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
++			VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
++			{ VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 });
++	}
++
++	static double picture_time(u64 now)
++	{
++		return s_state.offset + static_cast<double>(now - s_state.last_flip_us) / std::max(s_state.interval_us, 1.0);
++	}
++
++	// Called for every present. Returns the image to show instead of `src`. Sets `hide` when this guest flip was only
++	// recorded and must not be shown (the output clock in RSXThread.cpp shows pictures at a fixed rate instead).
++	//
++	// How it works (2026-12-11, owner: "make up for missing frames and keep it locked at whatever frame rate we want"):
++	// the screen runs one game frame behind. Between game frames A (prev) and B (cur) the clock shows pictures at time
++	// t = 0..1 (t = 0 is A, t = 1 is B). If the next game frame is late, the real frame B stays on screen (sharp; the old
++	// version kept B moving up to t = 1.5, which smeared on every dropped frame). When it arrives, the new pair starts at 0.
++	static vk::viewable_image* process(const vk::command_buffer& cmd, vk::viewable_image* src, bool emu_flip, bool& hide)
++	{
++		hide = false;
++		const int target = g_emuapp_framegen.load();
++		if (!target || !src || (src->aspect() & VK_IMAGE_ASPECT_COLOR_BIT) == 0)
++		{
++			if (s_state.prev) release_all();
++			return src;
++		}
++		const u64 period = 1000000 / static_cast<u64>(target == 1 ? 60 : std::clamp(target, 30, 240));
++		g_emuapp_fg_period_us = period;
++		const u64 now = get_system_time();
++
++		if (!emu_flip)
++		{
++			// The output clock (or an overlay update)
++			if (!s_state.active) return src;
++			if (now - s_state.last_flip_us > 250000)
++			{
++				// The game stopped showing frames (loading, menu, pause): stop the clock and keep the last frame
++				s_state.active = false;
++				g_emuapp_fg_due_us = 0;
++				return src;
++			}
++			const double t = std::min(picture_time(now), 1.0);   // late game frame: hold the real frame, sharp
++			const u32 w = s_state.w, h = s_state.h;
++			s_state.prev->change_layout(cmd, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
++			s_state.cur->change_layout(cmd, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
++			s_state.vec_fine->change_layout(cmd, VK_IMAGE_LAYOUT_GENERAL);
++			s_state.vec_coarse->change_layout(cmd, VK_IMAGE_LAYOUT_GENERAL);
++			s_state.out->change_layout(cmd, VK_IMAGE_LAYOUT_GENERAL);
++			const s32 fw = utils::aligned_div(w, 8u), fh = utils::aligned_div(h, 8u);
++			vk::get_compute_task<synth_task>()->dispatch(cmd, { s_state.prev.get(), s_state.cur.get(), s_state.vec_fine.get(), s_state.out.get(), s_state.vec_coarse.get() }, w, h, fw, fh, w, h, static_cast<float>(t));
++			cs_barrier(cmd, s_state.out.get());
++			if (t > 0.02 && std::abs(t - 1.0) > 0.02) g_emuapp_fg_generated++;
++			return s_state.out.get();
++		}
++
++		// A game frame
++		if (s_state.last_flip_us)
++		{
++			const double dt = std::clamp(static_cast<double>(now - s_state.last_flip_us), 5000.0, 200000.0);
++			// A single hitch (shader compile, streaming) must not slow the pacing or switch frame generation off.
++			// Only 3 late frames in a row count as a new game speed.
++			if (s_state.interval_us > 0 && dt > s_state.interval_us * 1.6 && s_state.late_run < 3)
++			{
++				s_state.late_run++;
++			}
++			else
++			{
++				s_state.late_run = 0;
++				s_state.interval_us = s_state.interval_us > 0 ? s_state.interval_us * 0.8 + dt * 0.2 : dt;
++			}
++		}
++
++		const u32 w = src->width(), h = src->height();
++		if (!ensure_images(w, h)) return src;
++		s_state.last_flip_us = now;
++
++		// Keep this frame: the old current one becomes the previous one
++		std::swap(s_state.prev, s_state.cur);
++		src->push_layout(cmd, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
++		s_state.cur->change_layout(cmd, VK_IMAGE_LAYOUT_GENERAL);
++		vk::get_compute_task<copy_task>()->dispatch(cmd, { src, s_state.cur.get() }, w, h, 0, 0, w, h, 0.f);
++		cs_barrier(cmd, s_state.cur.get());
++		src->pop_layout(cmd);
++		s_state.frames = std::min<u32>(s_state.frames + 1, 2);
++
++		// Only when the game is slower than the target (e.g. 30 fps game, 60 fps screen) and not a slide show
++		const bool want = s_state.frames >= 2 && s_state.interval_us >= period * 1.3 && s_state.interval_us <= 70000.0;
++		if (!want)
++		{
++			if (s_state.active)
++			{
++				s_state.active = false;
++				g_emuapp_fg_due_us = 0;
++			}
++			return src;
++		}
++
++		// Motion from prev to cur, used by every picture until the next game frame
++		s_state.prev->change_layout(cmd, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
++		s_state.cur->change_layout(cmd, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
++		s_state.vec_coarse->change_layout(cmd, VK_IMAGE_LAYOUT_GENERAL);
++		s_state.vec_fine->change_layout(cmd, VK_IMAGE_LAYOUT_GENERAL);
++		s_state.down_a->change_layout(cmd, VK_IMAGE_LAYOUT_GENERAL);
++		s_state.down_b->change_layout(cmd, VK_IMAGE_LAYOUT_GENERAL);
++		s_state.vec_region->change_layout(cmd, VK_IMAGE_LAYOUT_GENERAL);
++		const s32 cw = utils::aligned_div(w, 32u), ch = utils::aligned_div(h, 32u);
++		const s32 fw = utils::aligned_div(w, 8u), fh = utils::aligned_div(h, 8u);
++		const s32 dw = static_cast<s32>(std::max(w / 16, 1u)), dh = static_cast<s32>(std::max(h / 16, 1u));
++		const s32 rw = (dw + 7) / 8, rh = (dh + 7) / 8;
++		vk::get_compute_task<down_task>()->dispatch(cmd, { s_state.prev.get(), s_state.down_a.get() }, w, h, dw, dh, dw, dh, 0.f);
++		vk::get_compute_task<down_task>()->dispatch(cmd, { s_state.cur.get(), s_state.down_b.get() }, w, h, dw, dh, dw, dh, 0.f);
++		cs_barrier(cmd, s_state.down_a.get());
++		cs_barrier(cmd, s_state.down_b.get());
++		vk::get_compute_task<region_task>()->dispatch(cmd, { s_state.down_a.get(), s_state.down_b.get(), s_state.vec_region.get() }, dw, dh, rw, rh, rw, rh, 0.f);
++		cs_barrier(cmd, s_state.vec_region.get());
++		vk::get_compute_task<coarse_task>()->dispatch(cmd, { s_state.prev.get(), s_state.cur.get(), s_state.vec_coarse.get(), s_state.vec_region.get() }, w, h, cw, ch, cw, ch, 0.f);
++		cs_barrier(cmd, s_state.vec_coarse.get());
++		vk::get_compute_task<fine_task>()->dispatch(cmd, { s_state.prev.get(), s_state.cur.get(), s_state.vec_coarse.get(), s_state.vec_fine.get() }, w, h, fw, fh, fw, fh, 0.f);
++		cs_barrier(cmd, s_state.vec_fine.get());
++
++		if (!s_state.active)
++		{
++			// Start the clock. The screen still shows the previous frame, which is t = 0 of the new pair.
++			s_state.active = true;
++			s_state.offset = 0.0;
++			g_emuapp_fg_due_us = now + period;
++		}
++		else
++		{
++			// The screen shows the old current frame (t was held at 1), which is t = 0 of the new pair
++			s_state.offset = 0.0;
++		}
++		hide = true;
++		return src;
++	}
++}
++
++// Called by ~VKGSRender before the device goes away
++void vk_emuapp_fg_release()
++{
++	vk::emuapp_fg::release_all();
++}
++
+ namespace
+ {
+ 	VkFormat RSX_display_format_to_vk_format(u8 format)
+@@ -447,9 +1025,10 @@ bool VKGSRender::present_frame(const rsx::display_flip_info_t& info)
+ 		return false;
+ 	}
+ 
+-	if (!info.emu_flip)
++	if (!info.emu_flip && !g_emuapp_fg_tick)
+ 	{
+ 		// Native UI flips are requested from the local task. Submit outstanding work first.
++		// (Not for the emulator app's frame generation clock: 60 hard GPU waits a second, and the present submits anyway.)
+ 		flush_command_queue(true);
+ 	}
+ 
+@@ -584,6 +1163,18 @@ bool VKGSRender::present_frame(const rsx::display_flip_info_t& info)
+ 		};
+ 		image_to_flip = get_present_source(&present_info, avconfig);
+ 
++		// Emulator app: frame generation (see the top of this file). Not for stereo 3D.
++		if (!avconfig.stereo_enabled)
++		{
++			bool fg_hide = false;
++			image_to_flip = vk::emuapp_fg::process(*m_current_command_buffer, image_to_flip, info.emu_flip, fg_hide);
++			if (fg_hide)
++			{
++				// Recorded for frame generation; the output clock shows it. The work stays in the command buffer.
++				return false;
++			}
++		}
++
+ 		if (avconfig.stereo_enabled) [[unlikely]]
+ 		{
+ 			const auto [unused, min_expected_height] = rsx::apply_resolution_scale<true>(RSX(m_ctx)->resolution_scaling_config, RSX_SURFACE_DIMENSION_IGNORED, buffer_height + 30);
+@@ -689,7 +1280,9 @@ bool VKGSRender::present_frame(const rsx::display_flip_info_t& info)
  	const auto overlay_manager = RSX(m_ctx)->overlay_manager();
  	const bool has_overlay = (overlay_manager && overlay_manager->has_visible());
  	const bool user_asked_for_screenshot = g_user_asked_for_screenshot.exchange(false);
@@ -37,7 +1104,7 @@ index 2841145..8dd6269 100644
  	const bool need_media_capture = user_asked_for_screenshot || user_is_recording;
  
  	const auto render_overlays = [&](vk::framebuffer_holder* fbo, const areau& area)
-@@ -712,7 +714,17 @@ bool VKGSRender::present_frame(const rsx::display_flip_info_t& info)
+@@ -712,7 +1305,17 @@ bool VKGSRender::present_frame(const rsx::display_flip_info_t& info)
  	// That introduces a WRITE_AFTER_PRESENT (from the previous present) when we later try to present on a different CB
  	if (image_to_flip && need_media_capture)
  	{
@@ -56,7 +1123,7 @@ index 2841145..8dd6269 100644
  
  		vk::buffer sshot_vkbuf(*m_device, utils::align(sshot_size, 0x100000), m_device->get_memory_mapping().host_visible_coherent,
  			VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, VK_BUFFER_USAGE_TRANSFER_DST_BIT, 0, VMM_ALLOCATION_POOL_UNDEFINED);
-@@ -747,6 +759,31 @@ bool VKGSRender::present_frame(const rsx::display_flip_info_t& info)
+@@ -747,6 +1350,31 @@ bool VKGSRender::present_frame(const rsx::display_flip_info_t& info)
  			});
  		}
  
@@ -88,7 +1155,7 @@ index 2841145..8dd6269 100644
  		image_to_copy->push_layout(*m_current_command_buffer, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
  		vk::copy_image_to_buffer(*m_current_command_buffer, image_to_copy, &sshot_vkbuf, copy_info);
  		image_to_copy->pop_layout(*m_current_command_buffer);
-@@ -772,7 +809,7 @@ bool VKGSRender::present_frame(const rsx::display_flip_info_t& info)
+@@ -772,7 +1400,7 @@ bool VKGSRender::present_frame(const rsx::display_flip_info_t& info)
  		}
  		else
  		{
@@ -97,3 +1164,28 @@ index 2841145..8dd6269 100644
  		}
  	}
  
+@@ -1021,6 +1649,11 @@ bool VKGSRender::present_frame(const rsx::display_flip_info_t& info)
+ 
+ 	queue_swap_request();
+ 
++	if (info.emu_flip)
++	{
++		emuapp_renderdoc_frame(m_instance.handle());
++	}
++
+ 	m_ctx->stats.flip_time = m_profiler.duration();
+ 
+ 	m_frame->flip(m_context);
+diff --git a/rpcs3/Emu/RSX/VK/vkutils/instance.h b/rpcs3/Emu/RSX/VK/vkutils/instance.h
+index cb513b2..993d73b 100644
+--- a/rpcs3/Emu/RSX/VK/vkutils/instance.h
++++ b/rpcs3/Emu/RSX/VK/vkutils/instance.h
+@@ -47,6 +47,8 @@ namespace vk
+ 
+ 		instance() = default;
+ 
++		VkInstance handle() const { return m_instance; }   // Emulator app: RenderDoc frame capture (VKPresent.cpp)
++
+ 		~instance();
+ 
+ 		void destroy();
