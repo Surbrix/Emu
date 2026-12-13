@@ -35,7 +35,7 @@ A few free test games made for this emulator are included. Put games you own in 
 - N64: up to 4 players, one per PC. The host sends the game to everyone, so guests don't need a copy. When everyone has joined, the host presses **Start co-op**. If someone joins later, the host presses **Restart with everyone**. If a player leaves, their controller just stays idle.
 - GameCube: the same, up to 4 players, one per PC (the disc is sent to everyone and deleted when co-op ends).
 - Same house: either PC can host. The internet invite also contains the host's home-network address, so a PC on the same network connects directly.
-- Different houses: the host's router must forward TCP port 27888 to the host PC.
+- Different houses: use the **internet invite**, not the room code (the room code only searches the host's own network). The app asks the host's router to open TCP port 27888 by itself (UPnP); the host window says whether it worked. If the router doesn't allow that, forward TCP 27888 to the host PC in the router's settings.
 - After updating from an older version, the updater asks once for admin permission to let the room-code search (UDP 27888) through Windows Firewall.
 
 ## Problems?
@@ -44,4 +44,4 @@ Send `%LOCALAPPDATA%\Programs\Emulator\emulator-log.txt` (it lists the PC's hard
 
 The PS3 core is RPCS3 (GPL-2.0, https://rpcs3.net) built as a library; its license and source (RPCS3 commit + our changes) are in `app/licenses` and `app/source/ps3core`.
 
-Current version: 0.12.25
+Current version: 0.12.26
