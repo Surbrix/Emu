@@ -10,6 +10,14 @@ A desktop emulator for Windows (64-bit) with online co-op.
 
 If Windows SmartScreen warns about the file, click **More info > Run anyway**.
 
+**Installer window opens and closes right away?** Windows blocked the downloaded file, or the web page was saved instead of the file (open it with right-click > Edit: the real one starts with `@echo off`). Install this way instead: open **PowerShell** from the Start menu, paste this line and press Enter:
+
+```powershell
+$f="$env:TEMP\Install Emulator.bat"; iwr 'https://github.com/Surbrix/Emu/raw/main/Install%20Emulator.bat' -OutFile $f -UseBasicParsing; & $f
+```
+
+It downloads the same installer straight from GitHub and runs it, and the window stays open so any error can be read.
+
 A few free test games made for this emulator are included. Put games you own in `%LOCALAPPDATA%\Programs\Emulator\roms\<console>` or use **Add games** in the app.
 
 ## PlayStation 3
